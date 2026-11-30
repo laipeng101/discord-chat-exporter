@@ -1,6 +1,6 @@
 // ==UserScript==
 // @namespace    https://greasyfork.org/scripts/discord-chat-exporter
-// @version      1.6.4
+// @version      1.6.5
 // @match        https://discord.com/*
 // @match        https://ptb.discord.com/*
 // @match        https://canary.discord.com/*

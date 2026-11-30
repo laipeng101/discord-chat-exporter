@@ -47,6 +47,8 @@ The exporter follows the channel in the browser address. To export a thread, ope
 
 Copy and Download use the messages, dates, channel, format, and language selected when you click. A manual export can finish after a channel switch, while its completion message belongs to the channel visit where it started. If you click Copy again while a copy is pending, the latest request takes precedence.
 
+If the exporter cannot generate the output or start a download, the panel shows an error and keeps collected messages available for retry. After a download is requested, your browser manages saving the file.
+
 ## Export formats
 
 | Format | Best for |

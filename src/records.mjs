@@ -20,7 +20,7 @@ export function createRecordStore({ mergeAttachments, mergeMedia }) {
   const clearedIds = new Map();
   let countCache = null;
 
-  function save(route, observed, hasContent) {
+  function save(route, observed, hasContent, departed = false) {
     const { id, author, avatar, authorGroupId, timestampMs, text, contentParts, reply,
       forwarded, embeds, attachments, media, stickers, reactions, edited } = observed;
     let records = channels.get(route.key);
@@ -30,25 +30,30 @@ export function createRecordStore({ mergeAttachments, mergeMedia }) {
     }
     const previous = records.get(id);
     const old = previous || {};
+    // Detached DOM can lose rendered text or be partly torn down. Keep the
+    // cached fields and still merge newly discovered previews and media.
+    const keepText = departed && (old.text || old.contentParts?.length);
+    const useText = hasContent && !keepText;
+    const storedForwarded = departed && old.forwarded?.length ? old.forwarded : forwarded;
     records.set(id, {
       id,
       guildId: route.guildId,
       channelId: route.channelId,
       channelLabel: route.label || old.channelLabel || route.channelId,
-      author: author || old.author || '',
-      avatar: avatar || old.avatar || '',
-      authorGroupId: authorGroupId || old.authorGroupId,
+      author: (departed && old.author) || author || old.author || '',
+      avatar: (departed && old.avatar) || avatar || old.avatar || '',
+      authorGroupId: (departed && old.authorGroupId) || authorGroupId || old.authorGroupId,
       timestamp: old.timestamp || new Date(timestampMs).toISOString(),
       timestampMs,
-      text: hasContent ? text : (old.text || ''),
-      contentParts: hasContent ? contentParts : (old.contentParts || []),
-      reply: reply || old.reply || '',
-      ...(forwarded.length || old.forwarded ? { forwarded: forwarded.length ? forwarded : old.forwarded } : {}),
+      text: useText ? text : (old.text || ''),
+      contentParts: useText ? contentParts : (old.contentParts || []),
+      reply: (departed && old.reply) || reply || old.reply || '',
+      ...(storedForwarded.length || old.forwarded ? { forwarded: storedForwarded.length ? storedForwarded : old.forwarded } : {}),
       embeds: mergeArrays(embeds, old.embeds),
       attachments: mergeAttachments(attachments, old.attachments),
       media: mergeMedia(media, old.media),
       stickers: mergeArrays(stickers, old.stickers),
-      reactions,
+      reactions: (departed && old.reactions) || reactions,
       edited: edited || Boolean(old.edited),
       url: `${route.url}/${id}`
     });

@@ -9,6 +9,8 @@ const CHAT_LIST_SELECTOR = `${MESSAGE_LIST_SELECTOR}, ${LEGACY_LIST_SELECTOR}`;
 const MESSAGE_ROW_SELECTOR = '[id^="chat-messages-"]';
 const MESSAGE_ROW_ID = /^chat-messages-(\d{15,25})-(\d{15,25})$/;
 const HIDDEN_SELECTOR = '[hidden], [aria-hidden="true"]';
+const ROW_OWNERSHIP_ATTRIBUTES = new Set(['id', 'data-list-id', 'role', 'hidden', 'aria-hidden']);
+export const MESSAGE_LIST_ATTRIBUTES = [...ROW_OWNERSHIP_ATTRIBUTES, 'aria-labelledby'];
 const ATTACHMENT_SELECTOR = [
   'a[href*="cdn.discordapp.com/attachments/"]',
   'a[href*="media.discordapp.net/attachments/"]',
@@ -96,18 +98,23 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
     }
   }
 
+  function getCanonicalRow(row, directChild) {
+    const match = row.id.match(MESSAGE_ROW_ID);
+    if (!match) return null;
+    const [, channelId, id] = match;
+    const article = row.querySelector('[role="article"]');
+    // The welcome card uses the channel ID as a synthetic message ID.
+    const isWelcome = id === channelId && directChild && !article && row.matches(CHANNEL_WELCOME_SELECTOR);
+    return { channelId, id, item: article || row, isWelcome };
+  }
+
   function getMessageRows(root) {
     const rows = [];
     const listSelector = root.matches(MESSAGE_LIST_SELECTOR) ? MESSAGE_LIST_SELECTOR : CHAT_LIST_SELECTOR;
     for (const row of root.querySelectorAll(MESSAGE_ROW_SELECTOR)) {
-      const match = row.id.match(MESSAGE_ROW_ID);
-      if (!match || row.parentElement.closest(MESSAGE_ROW_SELECTOR) || row.closest(listSelector) !== root) continue;
-      const [, channelId, id] = match;
-      const article = row.querySelector('[role="article"]');
-      // A welcome card can identify its list and mark the start of history,
-      // but its synthetic message ID is just the channel ID.
-      const isWelcome = id === channelId && row.parentElement === root && !article && row.matches(CHANNEL_WELCOME_SELECTOR);
-      rows.push({ channelId, id, item: article || row, isWelcome });
+      if (row.parentElement.closest(MESSAGE_ROW_SELECTOR) || row.closest(listSelector) !== root) continue;
+      const candidate = getCanonicalRow(row, row.parentElement === root);
+      if (candidate) rows.push(candidate);
     }
     return rows;
   }
@@ -207,13 +214,23 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
     const reply = item.querySelector(`[id="message-reply-context-${id}"]`) ||
       item.querySelector('[class*="repliedMessage"]') ||
       item.querySelector('[class*="replying"]');
-    return reply ? clean(reply.innerText || reply.textContent) : '';
+    return clean(readableText(reply));
+  }
+
+  function readableText(node) {
+    if (!node) return '';
+    if (node.isConnected) return node.innerText || node.textContent;
+    // Detached rows have no rendered innerText, so preserve explicit line breaks.
+    if (!node.querySelector('br')) return node.textContent;
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+    return copy.textContent;
   }
 
   function getMessageText(content, parts = getContentParts(content)) {
     return clean(parts.length
       ? parts.map((part) => typeof part === 'string' ? part : part.name).join('')
-      : content?.innerText || content?.textContent);
+      : readableText(content));
   }
 
   function getForwarded(accessories) {
@@ -233,7 +250,7 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
     let nodes = [...item.querySelectorAll('[class*="embedWrapper"]')];
     if (!nodes.length) nodes = [...item.querySelectorAll('[class*="embedFull"]')];
 
-    return uniqueStrings(nodes.map((node) => node.innerText || node.textContent));
+    return uniqueStrings(nodes.map(readableText));
   }
 
   function getAttachments(item) {
@@ -361,6 +378,154 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
     return null;
   }
 
+  function saveMessage(id, item, saveRecord) {
+    const timestampMs = snowflakeToMilliseconds(id);
+    if (!Number.isFinite(timestampMs) || timestampMs > 8.64e15) return;
+    const content = [...item.querySelectorAll(`[id="message-content-${id}"]`)]
+      .find((node) => !node.closest('[id^="message-accessories-"], [id^="message-reply-context-"], [class*="repliedMessage"]'));
+    const accessories = item.querySelector(`[id="message-accessories-${id}"]`);
+
+    const avatarImage = findAvatar(item);
+    const author = getAuthor(item, id, avatarImage);
+    const avatar = normalizeAssetUrl(avatarImage?.currentSrc || avatarImage?.src || '');
+    const authorGroupId = item.getAttribute('aria-labelledby')?.match(/\bmessage-username-(\d{15,25})\b/)?.[1];
+
+    const contentParts = getContentParts(content);
+    const text = getMessageText(content, contentParts);
+    const reply = getReply(item, id);
+    const forwarded = getForwarded(accessories);
+    const embeds = getEmbeds(accessories || item);
+    const attachments = getAttachments(accessories || item);
+    const media = getMedia(accessories || item, attachments);
+    const stickers = getStickers(accessories || item);
+    const reactions = getReactions(item, id);
+
+    saveRecord({
+      id, author, avatar, authorGroupId, timestampMs, text, contentParts, reply,
+      forwarded, embeds, attachments, media, stickers, reactions,
+      edited: Boolean(item.querySelector('[class*="edited"]'))
+    }, Boolean(content));
+    return timestampMs;
+  }
+
+  function saveRemovedRows(route, root, mutations, saveRecord) {
+    if (!mutations.length || !root) return false;
+    // Observer records keep the old parent and attribute values even if the
+    // same batch later moves a wrapper between lists or changes its visibility.
+    const parents = new Map();
+    const childChanges = new Map();
+    const attributes = new Map();
+    const parentAt = (node) => parents.has(node) ? parents.get(node) : node.parentNode;
+    const attributeAt = (node, name) => {
+      const previous = attributes.get(node);
+      return previous?.has(name) ? previous.get(name) : node.getAttribute(name);
+    };
+    const isModernList = (node) => attributeAt(node, 'data-list-id')?.startsWith('chat-messages');
+    const isHidden = (node) => attributeAt(node, 'hidden') !== null || attributeAt(node, 'aria-hidden') === 'true';
+    const hasAncestor = (node, ancestor) => {
+      for (; node; node = parentAt(node)) if (node === ancestor) return true;
+      return false;
+    };
+    function wasOwnedAndVisible(row) {
+      let foundRoot = false;
+      let inMain = false;
+      const modern = isModernList(root);
+      if (!modern && attributeAt(root, 'role') !== 'list') return false;
+      for (let node = row; node; node = parentAt(node)) {
+        if (node === document) return foundRoot && (modern || inMain);
+        if (node.nodeType !== Node.ELEMENT_NODE) return false;
+        if (isHidden(node)) return false;
+        if (node === root) foundRoot = true;
+        else if (foundRoot) inMain ||= node.localName === 'main';
+        else if (isModernList(node) || (!modern && attributeAt(node, 'role') === 'list') ||
+          (node !== row && attributeAt(node, 'id')?.startsWith('chat-messages-'))) return false;
+      }
+      return false;
+    }
+
+    function childrenAt(node) {
+      const changes = childChanges.get(node);
+      if (!changes) return node.children;
+      let children = [...node.childNodes];
+      for (const { addedNodes, removedNodes, previousSibling, nextSibling } of changes) {
+        if (addedNodes.length) {
+          const added = new Set(addedNodes);
+          children = children.filter((child) => !added.has(child));
+        }
+        if (!removedNodes.length) continue;
+        // Restore children at their recorded position, including if the page
+        // tore down an earlier duplicate row after removing its container.
+        const next = children.indexOf(nextSibling);
+        const previous = children.indexOf(previousSibling);
+        const index = next >= 0 ? next : previous >= 0 ? previous + 1 : children.length;
+        children = [...children.slice(0, index), ...removedNodes, ...children.slice(index)];
+      }
+      return children;
+    }
+
+    function* rowsFrom(subtree) {
+      const pending = [subtree];
+      while (pending.length) {
+        const node = pending.pop();
+        if (node.matches(MESSAGE_ROW_SELECTOR)) {
+          yield node;
+          continue;
+        }
+        const children = childrenAt(node);
+        for (let index = children.length - 1; index >= 0; index--) {
+          if (children[index].nodeType === Node.ELEMENT_NODE) pending.push(children[index]);
+        }
+      }
+    }
+
+    const departures = [];
+    for (let index = mutations.length - 1; index >= 0; index--) {
+      const change = mutations[index];
+      const { target, attributeName, oldValue, addedNodes, removedNodes } = change;
+      if (attributeName) {
+        if (!ROW_OWNERSHIP_ATTRIBUTES.has(attributeName)) continue;
+        if (!attributes.has(target)) attributes.set(target, new Map());
+        attributes.get(target).set(attributeName, oldValue);
+        continue;
+      }
+      if (!childChanges.has(target)) childChanges.set(target, []);
+      childChanges.get(target).push(change);
+      for (const node of addedNodes) if (node.nodeType === Node.ELEMENT_NODE) parents.set(node, null);
+      for (const node of removedNodes) if (node.nodeType === Node.ELEMENT_NODE) parents.set(node, target);
+
+      const removedFromRoot = removedNodes.length && hasAncestor(target, root);
+      const candidates = [];
+      for (const node of removedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const subtree = removedFromRoot ? node : hasAncestor(root, node) ? root : null;
+        if (!subtree) continue;
+        for (const row of rowsFrom(subtree)) {
+          if (row.isConnected || row.id !== attributeAt(row, 'id') ||
+              !hasAncestor(row, subtree) || !wasOwnedAndVisible(row)) continue;
+          const candidate = getCanonicalRow(row, parentAt(row) === root);
+          if (candidate?.channelId === route.channelId && !candidate.isWelcome) candidates.push(candidate);
+        }
+      }
+      if (candidates.length) departures.push(candidates);
+    }
+
+    let saved = false;
+    const seenItems = new Set();
+    for (const candidates of departures.reverse()) {
+      const seenIds = new Set();
+      for (const { id, item } of candidates) {
+        // The first row for an ID wins within a departing view, as in scan().
+        if (seenIds.has(id) || seenItems.has(item)) continue;
+        if (saveMessage(id, item, saveRecord) !== undefined) {
+          seenIds.add(id);
+          seenItems.add(item);
+          saved = true;
+        }
+      }
+    }
+    return saved;
+  }
+
   function scan(route, saveRecord) {
     const list = findMessageList(route);
     if (!list) return { ids: [], minMs: NaN, maxMs: NaN, route, root: null };
@@ -372,32 +537,8 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
 
     for (const { id, item } of candidates) {
       if (seen.has(id)) continue;
-      const timestampMs = snowflakeToMilliseconds(id);
-      if (!Number.isFinite(timestampMs) || timestampMs > 8.64e15) continue;
-      const content = [...item.querySelectorAll(`[id="message-content-${id}"]`)]
-        .find((node) => !node.closest('[id^="message-accessories-"], [id^="message-reply-context-"], [class*="repliedMessage"]'));
-      const accessories = item.querySelector(`[id="message-accessories-${id}"]`);
-
-      const avatarImage = findAvatar(item);
-      const author = getAuthor(item, id, avatarImage);
-      const avatar = normalizeAssetUrl(avatarImage?.currentSrc || avatarImage?.src || '');
-      const authorGroupId = item.getAttribute('aria-labelledby')?.match(/\bmessage-username-(\d{15,25})\b/)?.[1];
-
-      const contentParts = getContentParts(content);
-      const text = getMessageText(content, contentParts);
-      const reply = getReply(item, id);
-      const forwarded = getForwarded(accessories);
-      const embeds = getEmbeds(accessories || item);
-      const attachments = getAttachments(accessories || item);
-      const media = getMedia(accessories || item, attachments);
-      const stickers = getStickers(accessories || item);
-      const reactions = getReactions(item, id);
-
-      saveRecord({
-        id, author, avatar, authorGroupId, timestampMs, text, contentParts, reply,
-        forwarded, embeds, attachments, media, stickers, reactions,
-        edited: Boolean(item.querySelector('[class*="edited"]'))
-      }, Boolean(content));
+      const timestampMs = saveMessage(id, item, saveRecord);
+      if (timestampMs === undefined) continue;
 
       ids.push(id);
       seen.add(id);
@@ -414,5 +555,5 @@ export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRo
     };
   }
 
-  return { scan, invalidateViewIdentity, hasChannelBeginning };
+  return { scan, saveRemovedRows, invalidateViewIdentity, hasChannelBeginning };
 }
