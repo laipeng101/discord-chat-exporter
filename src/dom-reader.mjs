@@ -20,31 +20,34 @@ const ATTACHMENT_SELECTOR = [
   'audio[src]'
 ].join(',');
 
-function affectsMessageList(root, { target, attributeName, oldValue, addedNodes, removedNodes }) {
-  if (root?.contains(target) || target.closest?.(CHAT_LIST_SELECTOR)) return true;
+function affectsMessageList(root, modern, { target, attributeName, oldValue, addedNodes, removedNodes }) {
+  if (root?.contains(target)) return true;
+  const selector = modern ? MESSAGE_LIST_SELECTOR : CHAT_LIST_SELECTOR;
+  const list = target.closest?.(selector);
+  // The reader prefers modern lists, and a later list cannot replace a valid
+  // earlier one through row changes alone. Still detect candidate root changes.
+  if (list && (!modern || !(root.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING))) return true;
   if (attributeName) {
-    if (attributeName === 'data-list-id') return oldValue?.startsWith('chat-messages');
-    if (attributeName === 'role') return oldValue === 'list' && target.closest('main');
+    if (attributeName === 'data-list-id') {
+      return target.matches(MESSAGE_LIST_SELECTOR) || oldValue?.startsWith('chat-messages');
+    }
+    if (attributeName === 'role') return !modern && oldValue === 'list' && target.closest('main');
     return (attributeName === 'hidden' || attributeName === 'aria-hidden') &&
-      target.querySelector(CHAT_LIST_SELECTOR);
+      (target.matches(selector) || target.querySelector(selector));
   }
   for (const nodes of [addedNodes, removedNodes]) {
     for (const node of nodes) {
-      if (node.matches?.(CHAT_LIST_SELECTOR) || node.querySelector?.(CHAT_LIST_SELECTOR)) return true;
+      if (node.matches?.(selector) || node.querySelector?.(selector)) return true;
     }
   }
   return false;
 }
 
-export function messageListChange(root, mutations) {
-  const rootUnavailable = root && (!root.isConnected || root.closest(HIDDEN_SELECTOR));
-  let change = null;
-  for (const mutation of mutations) {
-    if (!rootUnavailable && !affectsMessageList(root, mutation)) continue;
-    if (mutation.type === 'childList') return 'childList';
-    change = 'attributes';
-  }
-  return change;
+export function messageListChanged(root, mutations) {
+  const modern = root?.matches(MESSAGE_LIST_SELECTOR);
+  const rootUnavailable = root &&
+    (!root.isConnected || (!modern && !root.matches(LEGACY_LIST_SELECTOR)) || root.closest(HIDDEN_SELECTOR));
+  return mutations.some((mutation) => rootUnavailable || affectsMessageList(root, modern, mutation));
 }
 
 export function findScroller(root) {

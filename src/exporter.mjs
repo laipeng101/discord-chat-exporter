@@ -10,7 +10,7 @@
  * Shortcut: Alt/Option + Shift + D toggles the panel.
  */
 
-import { createDomReader, findScroller, messageListChange } from './dom-reader.mjs';
+import { createDomReader, findScroller, messageListChanged } from './dom-reader.mjs';
 import { createCollector } from './collection.mjs';
 import { createDiscordLabelParser } from './discord-dom-labels.mjs';
 import { createExportFormats } from './export-formats.mjs';
@@ -23,7 +23,8 @@ import { clean } from './text.mjs';
 
 const GLOBAL_KEY = '__discordChatExporter';
 const STORAGE_KEY = 'discord-chat-exporter:settings:v1';
-const MESSAGE_LIST_ATTRIBUTES = ['id', 'data-list-id', 'role', 'hidden', 'aria-hidden'];
+const MESSAGE_LIST_ATTRIBUTES = ['id', 'data-list-id', 'role', 'hidden', 'aria-hidden', 'aria-labelledby'];
+const SCAN_INTERVAL_MS = 150;
 
 function todayString() {
   const now = new Date();
@@ -96,10 +97,12 @@ export function installExporter(catalog, version) {
   const formats = createExportFormats(version, discordLabels, mediaTools);
   const settings = loadSettings();
   let scanTimer = null;
-  let structuralScanPending = false;
   let activeRouteKey;
   let messageList = null;
   let lastTitle = '';
+  let statusRevision = 0;
+  let copyRevision = 0;
+  let clipboardWrite = null;
   let destroyed = false;
 
   const collector = createCollector({
@@ -138,7 +141,18 @@ export function installExporter(catalog, version) {
   }
 
   function setStatus(key, values, tone) {
+    statusRevision++;
     panel.setStatus(key, values, tone);
+  }
+
+  function reserveExportStatus(route) {
+    const revision = ++statusRevision;
+    return (key, count, tone) => {
+      // A completed export must not replace newer feedback, including after A → B → A.
+      if (!destroyed && revision === statusRevision && getRoute()?.key === route.key) {
+        setStatus(key, { count }, tone);
+      }
+    };
   }
 
   function getDateBounds(showError = false) {
@@ -166,17 +180,17 @@ export function installExporter(catalog, version) {
   function cancelQueuedScan() {
     clearTimeout(scanTimer);
     scanTimer = null;
-    structuralScanPending = false;
   }
 
   function scanVisible() {
+    // The timer must be reusable even if the route no longer matches.
+    cancelQueuedScan();
     const route = getRoute();
     if (destroyed || !route || route.key !== activeRouteKey) return reader.scan(null);
 
-    // This scan supersedes earlier notifications, including a pending debounce.
+    // This scan also supersedes earlier notifications.
     observer.takeRecords();
     contentObserver.takeRecords();
-    cancelQueuedScan();
     panel.ensureMounted();
     const scan = reader.scan(route, (observed, hasContent) => records.save(route, observed, hasContent));
     watchMessageList(scan.root);
@@ -198,18 +212,13 @@ export function installExporter(catalog, version) {
 
   function scheduleViewScan(mutations) {
     panel.ensureMounted();
-    const change = messageListChange(messageList, mutations);
-    if (change === 'childList') queueScan(true);
-    else if (change === 'attributes' || lastTitle !== document.title) queueScan();
+    if (scanTimer !== null) return;
+    if (lastTitle !== document.title || messageListChanged(messageList, mutations)) queueScan();
   }
 
-  function queueScan(structural = false) {
-    // Attribute changes and media events must not postpone a structural scan:
-    // Discord might unmount the newly rendered preview before the next scan.
-    if (!structural && structuralScanPending) return;
-    clearTimeout(scanTimer);
-    structuralScanPending = structural;
-    scanTimer = setTimeout(scanVisible, 150);
+  function queueScan() {
+    // Keep the first notification's deadline even while the virtual list keeps changing.
+    if (scanTimer === null) scanTimer = setTimeout(scanVisible, SCAN_INTERVAL_MS);
   }
 
   function onMediaReady(event) {
@@ -231,16 +240,17 @@ export function installExporter(catalog, version) {
   }
 
   function complete(mayDownload) {
-    const count = currentCount().selected;
+    const route = getRoute();
+    const bounds = getDateBounds();
+    const count = records.count(route, bounds).selected;
     setStatus('done', { count }, 'success');
-    if (settings.autoDownload && count) return downloadMessages(selectedRecords(), mayDownload);
+    if (settings.autoDownload && count) return downloadMessages(captureExport(route, bounds), mayDownload);
   }
 
-  function buildExport(format, messages) {
-    const context = {};
+  function captureExport(route, bounds) {
+    const { format, startDate, endDate } = settings;
+    const context = { route, dateRange: { startDate, endDate } };
     if (format === 'json' || format === 'html') {
-      context.route = getRoute();
-      context.dateRange = settings;
       context.generatedAt = new Date();
       context.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
     }
@@ -249,79 +259,99 @@ export function installExporter(catalog, version) {
       context.tr = translator(context.language);
       if (format === 'html') context.direction = i18n.direction(context.language);
     }
-    return formats.buildExport(format, messages, context);
+    return { format, messages: records.selectedRecords(route, bounds), context };
   }
 
-  function exportFileStem() {
-    const route = getRoute();
-    const channel = clean(route?.label || route?.channelId || 'channel')
+  function prepareManualExport() {
+    if (destroyed) return null;
+    // A manual action can arrive before Discord's next DOM notification.
+    routeWatcher.sync();
+    const { route } = scanVisible();
+    if (!route) return null;
+    const bounds = getDateBounds(true);
+    if (!bounds) return null;
+
+    const snapshot = captureExport(route, bounds);
+    if (snapshot.messages.length) return snapshot;
+    setStatus('noMessages', {}, 'warning');
+    return null;
+  }
+
+  function exportFileStem({ route, dateRange }) {
+    const channel = clean(route.label || route.channelId)
       .replace(/[\\/:*?"<>|]+/g, '-')
       .replace(/[^\p{L}\p{N}._#-]+/gu, '-')
       .replace(/-{2,}/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 70) || 'channel';
-    return `discord-chat-${channel}-${settings.startDate}_${settings.endDate}`;
+    return `discord-chat-${channel}-${dateRange.startDate}_${dateRange.endDate}`;
   }
 
-  async function copyToClipboard(text) {
+  async function copyToClipboard(text, mayWrite) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch (_) {
+      if (!mayWrite() || !document.body) return false;
       const textarea = document.createElement('textarea');
       textarea.value = text;
       textarea.style.cssText = 'position:fixed;left:-999999px;top:0;opacity:0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      const success = document.execCommand('copy');
-      textarea.remove();
-      return success;
+      try {
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        return mayWrite() && document.execCommand('copy');
+      } catch (_) {
+        return false;
+      } finally {
+        textarea.remove();
+      }
     }
   }
 
   async function copyExport() {
-    scanVisible();
-    if (!getDateBounds(true)) return false;
-    const messages = selectedRecords();
-    if (!messages.length) {
-      setStatus('noMessages', {}, 'warning');
-      return false;
+    const revision = ++copyRevision;
+    const snapshot = prepareManualExport();
+    if (!snapshot) return false;
+    const { format, messages, context } = snapshot;
+    const finish = reserveExportStatus(context.route);
+    const output = await formats.buildExport(format, messages, context);
+    const mayWrite = () => !destroyed && revision === copyRevision;
+    if (!mayWrite()) return false;
+    // A browser write already in flight cannot be cancelled. Let it settle
+    // before sending a newer value, and prevent stale requests from falling back.
+    if (clipboardWrite) {
+      await clipboardWrite;
+      if (!mayWrite()) return false;
     }
-
-    const output = await buildExport(settings.format, messages);
-    const success = await copyToClipboard(output.content);
-    setStatus(success ? 'copied' : 'copyFailed', { count: messages.length }, success ? 'success' : 'error');
+    const write = copyToClipboard(output.content, mayWrite);
+    clipboardWrite = write;
+    const success = await write;
+    if (clipboardWrite === write) clipboardWrite = null;
+    finish(success ? 'copied' : 'copyFailed', messages.length, success ? 'success' : 'error');
     return success;
   }
 
   async function downloadExport() {
-    scanVisible();
-    if (!getDateBounds(true)) return false;
-    const messages = selectedRecords();
-    if (!messages.length) {
-      setStatus('noMessages', {}, 'warning');
-      return false;
-    }
-
-    return downloadMessages(messages);
+    const snapshot = prepareManualExport();
+    return snapshot ? downloadMessages(snapshot) : false;
   }
 
-  async function downloadMessages(messages, mayDownload = () => true) {
-    const fileStem = exportFileStem();
-    const output = await buildExport(settings.format, messages);
-    if (!mayDownload()) return false;
+  async function downloadMessages({ format, messages, context }, mayDownload) {
+    const finish = reserveExportStatus(context.route);
+    const output = await formats.buildExport(format, messages, context);
+    if (destroyed || (mayDownload && !mayDownload())) return false;
 
     const blob = new Blob([output.content], { type: output.mime });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `${fileStem}.${output.extension}`;
+    anchor.download = `${exportFileStem(context)}.${output.extension}`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    setStatus('downloaded', { count: messages.length }, 'success');
+    finish('downloaded', messages.length, 'success');
     return true;
   }
 
@@ -379,14 +409,14 @@ export function installExporter(catalog, version) {
     else {
       lastTitle = document.title;
       updateCount();
-      queueScan(true);
+      queueScan();
     }
   }
 
-  const stopWatchingNavigation = watchNavigation(syncRoute, MESSAGE_LIST_ATTRIBUTES);
+  const routeWatcher = watchNavigation(syncRoute, MESSAGE_LIST_ATTRIBUTES);
   // A page restored from the back/forward cache must not resume old collection.
   window.addEventListener('pagehide', collector.cancel);
-  syncRoute();
+  routeWatcher.sync();
 
   window[GLOBAL_KEY] = {
     version,
@@ -402,7 +432,7 @@ export function installExporter(catalog, version) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      stopWatchingNavigation();
+      routeWatcher.stop();
       window.removeEventListener('pagehide', collector.cancel);
       collector.stop();
       disconnectView();

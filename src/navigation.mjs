@@ -1,22 +1,29 @@
 export function watchNavigation(onChange, attributeFilter) {
   const navigation = window.navigation;
-  window.addEventListener('pageshow', onChange);
+  let pathname = location.pathname;
+
+  function sync() {
+    pathname = location.pathname;
+    onChange?.();
+  }
+
+  window.addEventListener('pageshow', sync);
 
   if (navigation?.currentEntry) {
-    navigation.addEventListener('currententrychange', onChange);
-    return () => {
-      navigation.removeEventListener('currententrychange', onChange);
-      window.removeEventListener('pageshow', onChange);
+    navigation.addEventListener('currententrychange', sync);
+    return {
+      sync,
+      stop() {
+        navigation.removeEventListener('currententrychange', sync);
+        window.removeEventListener('pageshow', sync);
+        onChange = null;
+      }
     };
   }
 
   // Older browsers have no event for pushState or replaceState.
-  let pathname = location.pathname;
   function checkPath() {
-    const nextPath = location.pathname;
-    if (pathname === nextPath) return;
-    pathname = nextPath;
-    onChange?.();
+    if (pathname !== location.pathname) sync();
   }
   const { history } = window;
   const restoreMethods = ['pushState', 'replaceState'].map((name) => {
@@ -42,12 +49,15 @@ export function watchNavigation(onChange, attributeFilter) {
   observer.observe(document, { childList: true, subtree: true, attributeFilter });
   window.addEventListener('popstate', checkPath);
 
-  return () => {
-    observer.disconnect();
-    restoreMethods.forEach((restore) => restore());
-    window.removeEventListener('popstate', checkPath);
-    window.removeEventListener('pageshow', onChange);
-    // A later History wrapper may still hold our wrapper after teardown.
-    onChange = null;
+  return {
+    sync,
+    stop() {
+      observer.disconnect();
+      restoreMethods.forEach((restore) => restore());
+      window.removeEventListener('popstate', checkPath);
+      window.removeEventListener('pageshow', sync);
+      // A later History wrapper may still hold our wrapper after teardown.
+      onChange = null;
+    }
   };
 }

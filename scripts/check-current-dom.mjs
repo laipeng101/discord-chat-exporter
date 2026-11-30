@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { JSDOM } from 'jsdom';
 import { readCatalog } from './build.mjs';
+import { createExportFormats } from '../src/export-formats.mjs';
 
 const source = readFileSync(new URL('../discord-chat-exporter.user.js', import.meta.url), 'utf8');
 const baselineSource = process.env.DCE_BASELINE_PATH && readFileSync(process.env.DCE_BASELINE_PATH, 'utf8');
@@ -248,6 +250,77 @@ test('detects legacy browser navigation when the app cached History before insta
   assert.ok(document.getElementById(panelId), 'a canonical ID change alone can reveal the route');
   [...timers.values()][0].callback();
   assert.equal(api.count(), 1);
+});
+
+test('a scan skipped during an unobserved navigation leaves the timer available', async (t) => {
+  let appNavigate;
+  const { window, getRecord } = openFixture(t, {
+    beforeInstall(window) {
+      appNavigate = window.history.replaceState.bind(window.history);
+    }
+  });
+  const timers = trackTimers(window);
+  const body = window.document.getElementById('message-content-' + ids.head);
+  body.textContent = 'Changed before the navigation';
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+
+  appNavigate({}, '', otherChannelPath);
+  [...timers.values()][0].callback();
+  assert.equal(timers.size, 0);
+  appNavigate({}, '', channelPath);
+  body.textContent = 'Changed after returning';
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(getRecord(ids.head).text, 'Changed after returning');
+});
+
+test('manual download reconciles a cached History change before reading the returned channel', async (t) => {
+  let appNavigate;
+  const { api, window } = openFixture(t, {
+    rows: row(ids.head, content(ids.head, 'Cached first channel')),
+    beforeInstall(window) {
+      appNavigate = window.history.replaceState.bind(window.history);
+    }
+  });
+  window.history.replaceState({}, '', otherChannelPath);
+  window.document.querySelector('ol').innerHTML =
+    row(ids.otherChannel, content(ids.otherChannel, 'Visible second channel'), { channel: otherChannelId });
+  api.scan();
+  assert.equal(api.messages()[0].text, 'Visible second channel');
+
+  appNavigate({}, '', channelPath);
+  let exported;
+  window.URL.createObjectURL = (blob) => { exported = blob; return 'blob:https://discord.com/returned'; };
+  window.URL.revokeObjectURL = () => {};
+  window.HTMLAnchorElement.prototype.click = () => {};
+  assert.equal(await api.download(), true);
+  const text = await exported.text();
+  assert.match(text, /Cached first channel/);
+  assert.doesNotMatch(text, /Visible second channel/);
+});
+
+test('background navigation keeps tracking after a manual export observes a route first', async (t) => {
+  let appNavigate;
+  const { api, window, getRecord } = openFixture(t, {
+    rows: row(ids.head, content(ids.head, 'First channel before')),
+    beforeInstall(window) {
+      appNavigate = window.history.replaceState.bind(window.history);
+    }
+  });
+  // Drain the initial panel mount mutations before exercising cached History.
+  await new Promise(setImmediate);
+  const timers = trackTimers(window);
+  appNavigate({}, '', otherChannelPath);
+  assert.equal(await api.download(), false);
+
+  appNavigate({}, '', channelPath);
+  window.document.getElementById('message-content-' + ids.head).textContent = 'First channel after returning';
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(getRecord(ids.head).text, 'First channel after returning');
 });
 
 test('mounts on direct entry even when History methods cannot be wrapped', (t) => {
@@ -562,17 +635,87 @@ test('scans message changes and replacement lists while ignoring unrelated DOM c
   assert.equal(getRecord(ids.head).text, 'Scanned explicitly');
 });
 
-test('retains lazy previews before the row unmounts despite in-place updates', async (t) => {
+test('ignores later-list churn while preserving earlier candidates and list identity changes', async (t) => {
+  const { window, getRecord } = openFixture(t, {
+    rows: row(ids.head, content(ids.head, 'Selected list')),
+    beforeInstall(window) {
+      const root = window.document.querySelector('ol');
+      root.insertAdjacentHTML('beforebegin', '<ol id="earlier" data-list-id="chat-messages">' +
+        row(ids.head, content(ids.head, 'Earlier list'), { channel: otherChannelId }) + '</ol>');
+      root.insertAdjacentHTML('afterend', '<ol id="later" data-list-id="chat-messages">' +
+        row(ids.otherChannel, content(ids.otherChannel, 'Later list'), { channel: otherChannelId }) + '</ol>' +
+        '<ol id="generic" role="list"></ol>');
+    }
+  });
+  const { document } = window;
+  const timers = trackTimers(window);
+  const later = document.getElementById('later');
+  const generic = document.getElementById('generic');
+  for (let index = 0; index < 5; index++) {
+    later.firstElementChild.append(document.createElement('span'));
+    generic.append(document.createElement('li'));
+    await Promise.resolve();
+    assert.equal(timers.size, 0);
+  }
+
+  later.hidden = true;
+  await Promise.resolve();
+  assert.equal(timers.size, 1, 'a candidate changing visibility still prompts list selection');
+  [...timers.values()][0].callback();
+  assert.equal(timers.size, 0);
+
+  document.getElementById('earlier').firstElementChild.id = 'chat-messages-' + channelId + '-' + ids.head;
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(getRecord(ids.head).text, 'Earlier list');
+});
+
+test('reselects a legacy list when the selected root moves outside main', async (t) => {
+  const { window, getRecord } = openFixture(t, {
+    rows: row(ids.head, content(ids.head, 'First legacy list')),
+    beforeInstall(window) {
+      const root = window.document.querySelector('ol');
+      root.removeAttribute('data-list-id');
+      root.insertAdjacentHTML('afterend', '<ol role="list">' +
+        row(ids.continuation, content(ids.continuation, 'Second legacy list')) + '</ol>');
+    }
+  });
+  const { document } = window;
+  const timers = trackTimers(window);
+  assert.equal(getRecord(ids.continuation), undefined);
+  document.body.append(document.querySelector('ol'));
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(getRecord(ids.continuation).text, 'Second legacy list');
+});
+
+test('a reused list can become readable when a legacy row receives its ARIA label', async (t) => {
+  const { window, getRecord } = openFixture(t, {
+    rows: '<li role="article">' + content(ids.head, 'Known legacy message') + '</li>'
+  });
+  const timers = trackTimers(window);
+  window.history.pushState({}, '', otherChannelPath);
+  window.history.pushState({}, '', channelPath);
+  const root = window.document.querySelector('ol');
+  root.innerHTML = '<li role="article">' +
+    accessories(ids.head, '<a download href="' + originalUrl + '">Attachment</a>') + '</li>';
+  await Promise.resolve();
+  [...timers.values()][0].callback();
+  assert.equal(getRecord(ids.head).attachments.length, 0);
+  root.firstElementChild.setAttribute('aria-labelledby', 'message-timestamp-' + ids.head);
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.deepEqual(Array.from(getRecord(ids.head).attachments), [originalUrl]);
+});
+
+test('keeps the first scan deadline during structural and in-place churn and retains the preview', async (t) => {
   const { window, api, getRecord } = openFixture(t, {
     rows: row(ids.head, content(ids.head, 'A message with a lazy preview') + accessories(ids.head, ''))
   });
-  const timers = new Map();
-  let timerId = 0;
-  window.setTimeout = (callback) => {
-    timers.set(++timerId, callback);
-    return timerId;
-  };
-  window.clearTimeout = (id) => timers.delete(id);
+  const timers = trackTimers(window);
 
   const item = window.document.getElementById(`chat-messages-${channelId}-${ids.head}`);
   const preview = 'https://images-ext-1.discordapp.net/external/hash/https/example.com/preview.mp4';
@@ -580,7 +723,14 @@ test('retains lazy previews before the row unmounts despite in-place updates', a
   container.innerHTML = `<div class="inlineMediaEmbed_x"><video src="${preview}" aria-label="Preview"></video></div>`;
   await Promise.resolve();
   assert.equal(timers.size, 1);
-  const [scheduled] = timers.keys();
+  const [[scheduled, scan]] = timers;
+  assert.equal(scan.delay, 150);
+
+  for (let index = 0; index < 5; index++) {
+    item.append(window.document.createElement('span'));
+    await Promise.resolve();
+    assert.deepEqual([...timers.keys()], [scheduled], 'structural changes do not restart the timer');
+  }
 
   // These signals arrive between the preview mounting and the list virtualizing the row.
   item.style.setProperty('--row-offset', '12px');
@@ -589,19 +739,17 @@ test('retains lazy previews before the row unmounts despite in-place updates', a
   container.querySelector('video').dispatchEvent(new window.Event('loadedmetadata'));
   await Promise.resolve();
   assert.deepEqual([...timers.keys()], [scheduled]);
-  const scan = timers.get(scheduled);
-  timers.delete(scheduled);
-  scan();
+  scan.callback();
+  assert.equal(timers.size, 0);
 
-  // When there is no pending structural scan, in-place changes still debounce.
+  // A fresh batch starts after the first scan, and content-only churn also has a deadline.
   item.style.setProperty('--row-offset', '16px');
   await Promise.resolve();
   assert.equal(timers.size, 1);
   const [contentOnly] = timers.keys();
   item.style.setProperty('--row-offset', '20px');
   await Promise.resolve();
-  assert.equal(timers.size, 1);
-  assert.equal(timers.has(contentOnly), false);
+  assert.deepEqual([...timers.keys()], [contentOnly]);
 
   item.remove();
   api.scan();
@@ -650,10 +798,13 @@ async function exportFormat({ window, api }, format) {
   };
   assert.equal(await api.download(), true);
   assert.ok(blob, `Expected a ${format} download`);
+  if (format === 'csv') {
+    assert.deepEqual(new Uint8Array(await blob.slice(0, 3).arrayBuffer()), Uint8Array.of(0xef, 0xbb, 0xbf));
+  }
   return blob.text();
 }
 
-test('matches the baseline in all four formats and both HTML encodings', { skip: !baselineSource }, async (t) => {
+test('preserves baseline exports apart from CSV text protection and the exporter version', { skip: !baselineSource }, async (t) => {
   const baseline = openFixture(t, { script: baselineSource, freezeClock: true });
   const candidate = openFixture(t, { freezeClock: true });
   assert.deepEqual(Object.keys(candidate.api), Object.keys(baseline.api));
@@ -662,6 +813,9 @@ test('matches the baseline in all four formats and both HTML encodings', { skip:
   for (const format of ['txt', 'csv', 'json', 'html']) {
     const actual = await exportFormat(candidate, format);
     let expected = await exportFormat(baseline, format);
+    if (format === 'csv') {
+      expected = expected.replace(/^"(\d{15,25})",/gm, "\"'$1\",");
+    }
     if (format === 'json') {
       const baselineExporter = `Discord Chat Exporter ${baseline.api.version}`;
       const candidateExporter = `Discord Chat Exporter ${candidate.api.version}`;
@@ -677,6 +831,197 @@ test('matches the baseline in all four formats and both HTML encodings', { skip:
   candidate.window.CompressionStream = undefined;
   baseline.window.CompressionStream = undefined;
   assert.equal(await exportFormat(candidate, 'html'), await exportFormat(baseline, 'html'));
+});
+
+test('protects CSV IDs and formula prefixes while preserving quoted, multiline fields', async (t) => {
+  const rows = row(ids.head, username(ids.head, '+1+1', firstAvatar) +
+    content(ids.head, '=1+1&quot;,second field') +
+    '<div class="repliedMessage_x">' + content(ids.quoted, '-1+1') + '</div>' +
+    forwardedCard(ids.head, '@SUM(1)\nanother line'));
+  const app = openFixture(t, { rows });
+  const csv = await exportFormat(app, 'csv');
+  assert.ok(csv.startsWith('"id","timestamp","author",'));
+  assert.ok(csv.includes('\n"\'' + ids.head + '",'));
+  assert.ok(csv.includes('"\'+1+1"'));
+  assert.ok(csv.includes('"\'=1+1"",second field","\'-1+1"'));
+  assert.ok(csv.includes('"\'@SUM(1)\nanother line"'));
+  const json = JSON.parse(await exportFormat(app, 'json')).messages[0];
+  assert.equal(json.id, ids.head);
+  assert.equal(json.text, '=1+1",second field');
+
+  const { buildExport } = createExportFormats('test', {}, {});
+  const record = { id: ids.head, author: 'Normal Author', reactions: [] };
+  for (const text of ['\tleading tab', '\rleading CR', '\nleading LF', ' \u2060＝1+1', '＋1+1', '－1+1', '＠SUM(1)']) {
+    const output = await buildExport('csv', [{ ...record, text }]);
+    assert.ok(output.content.includes('"\'' + text + '"'), JSON.stringify(text));
+  }
+});
+
+test('manual HTML download keeps its original dates, channel, language, and messages', async (t) => {
+  const { api, window } = openFixture(t, { rows: row(ids.head, content(ids.head, 'Original text')) });
+  const panel = window.document.getElementById(panelId).shadowRoot;
+  const change = (selector, value) => {
+    const input = panel.querySelector(selector);
+    input.value = value;
+    input.dispatchEvent(new window.Event('change'));
+  };
+  change('.format', 'html');
+
+  let blob;
+  let filename;
+  window.URL.createObjectURL = (file) => { blob = file; return 'blob:https://discord.com/snapshot'; };
+  window.URL.revokeObjectURL = () => {};
+  window.HTMLAnchorElement.prototype.click = function () { filename = this.download; };
+
+  const pending = api.download();
+  window.document.title = 'Discord | #later';
+  window.document.getElementById('message-content-' + ids.head).textContent = 'Edited after the request';
+  change('.start-date', '2026-11-03');
+  change('.end-date', '2026-11-05');
+  change('.language', 'fr');
+  change('.format', 'json');
+  panel.querySelector('.scan').click();
+  const newerStatus = panel.querySelector('.status').textContent;
+
+  assert.equal(await pending, true);
+  assert.equal(filename, 'discord-chat-#fixture-' + date + '_' + date + '.html');
+  assert.equal(blob.type, 'text/html;charset=utf-8');
+  assert.equal(panel.querySelector('.status').textContent, newerStatus);
+  const archive = new JSDOM(await blob.text());
+  t.after(() => archive.window.close());
+  const { document } = archive.window;
+  assert.equal(document.documentElement.lang, 'en');
+  assert.equal(document.title, '#fixture');
+  assert.equal(document.querySelector('.meta-pill').textContent, date + ' — ' + date);
+  const payload = document.getElementById('archive-data');
+  assert.equal(payload.dataset.encoding, 'gzip-base64');
+  const archived = JSON.parse(gunzipSync(Buffer.from(payload.textContent, 'base64')));
+  assert.deepEqual(archived.m.map((entry) => [entry[0], entry[3]]), [[ids.head, 'Original text']]);
+});
+
+test('a pending manual download survives a channel switch without changing the panel on return', async (t) => {
+  const { api, window } = openFixture(t);
+  const panel = window.document.getElementById(panelId).shadowRoot;
+  const format = panel.querySelector('.format');
+  format.value = 'html';
+  format.dispatchEvent(new window.Event('change'));
+  let downloads = 0;
+  window.URL.createObjectURL = () => 'blob:https://discord.com/snapshot';
+  window.URL.revokeObjectURL = () => {};
+  window.HTMLAnchorElement.prototype.click = () => { downloads++; };
+
+  const pending = api.download();
+  window.history.pushState({}, '', otherChannelPath);
+  window.history.pushState({}, '', channelPath);
+  assert.equal(await pending, true);
+  assert.equal(downloads, 1);
+  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages.idle);
+});
+
+test('clipboard completion does not announce copied messages in another channel', async (t) => {
+  const { window } = openFixture(t, { rows: row(ids.head, content(ids.head, 'Copied from the first channel')) });
+  const panel = window.document.getElementById(panelId).shadowRoot;
+  const { promise: writing, resolve: started } = Promise.withResolvers();
+  const { promise: write, resolve: finish } = Promise.withResolvers();
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: {
+      writeText(content) {
+        started(content);
+        return write;
+      }
+    }
+  });
+  panel.querySelector('.copy').click();
+  assert.match(await writing, /Copied from the first channel/);
+  window.history.pushState({}, '', otherChannelPath);
+  finish();
+  await new Promise(setImmediate);
+  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages.idle);
+});
+
+test('a slow HTML copy cannot overwrite a newer text copy', async (t) => {
+  const { window } = openFixture(t, { rows: row(ids.head, content(ids.head, 'First copy')) });
+  const panel = window.document.getElementById(panelId).shadowRoot;
+  const format = panel.querySelector('.format');
+  const { promise: waiting, resolve: confirmWaiting } = Promise.withResolvers();
+  const { promise: release, resolve: finishCompression } = Promise.withResolvers();
+  window.Response = class extends Response {
+    async arrayBuffer() {
+      const bytes = await super.arrayBuffer();
+      confirmWaiting();
+      await release;
+      return bytes;
+    }
+  };
+  const writes = [];
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: { async writeText(text) { writes.push(text); } }
+  });
+
+  format.value = 'html';
+  format.dispatchEvent(new window.Event('change'));
+  panel.querySelector('.copy').click();
+  await waiting;
+  window.document.getElementById('message-content-' + ids.head).textContent = 'Second copy';
+  format.value = 'txt';
+  format.dispatchEvent(new window.Event('change'));
+  panel.querySelector('.copy').click();
+  await new Promise(setImmediate);
+  finishCompression();
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /Second copy/);
+  assert.match(panel.querySelector('.status').textContent, /copied/i);
+});
+
+test('a newer copy waits for an in-flight write and prevents an older fallback', async (t) => {
+  const { window } = openFixture(t, { rows: row(ids.head, content(ids.head, 'First copy')) });
+  const panel = window.document.getElementById(panelId).shadowRoot;
+  const { promise: pending, reject } = Promise.withResolvers();
+  const writes = [];
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: {
+      writeText(text) {
+        writes.push(text);
+        return writes.length === 1 ? pending : Promise.resolve();
+      }
+    }
+  });
+  let fallbacks = 0;
+  window.document.execCommand = () => { fallbacks++; return true; };
+
+  panel.querySelector('.copy').click();
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 1);
+  window.document.getElementById('message-content-' + ids.head).textContent = 'Second copy';
+  panel.querySelector('.copy').click();
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 1);
+
+  reject(new Error('Clipboard access denied for the first copy'));
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 2);
+  assert.match(writes[1], /Second copy/);
+  assert.equal(fallbacks, 0);
+  assert.match(panel.querySelector('.status').textContent, /copied/i);
+});
+
+test('aborts the clipboard fallback if focusing its textarea destroys the exporter', async (t) => {
+  const { api, window } = openFixture(t);
+  const { document } = window;
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: { async writeText() { throw new Error('Clipboard access denied'); } }
+  });
+  document.addEventListener('focusin', (event) => {
+    if (event.target.matches('textarea')) api.destroy();
+  });
+  let fallbacks = 0;
+  document.execCommand = () => { fallbacks++; return true; };
+  document.getElementById(panelId).shadowRoot.querySelector('.copy').click();
+  await new Promise(setImmediate);
+  assert.equal(window.__discordChatExporter, undefined);
+  assert.equal(fallbacks, 0);
+  assert.equal(document.querySelector('textarea'), null);
 });
 
 async function checkInterruptedHtmlExport(t, interrupt, status) {

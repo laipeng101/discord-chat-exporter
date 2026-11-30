@@ -45,6 +45,8 @@ Dates use your browser's local time zone; the end date includes the whole select
 
 The exporter follows the channel in the browser address. To export a thread, open the thread as its own channel page. Leaving a conversation stops automatic collection for it. Messages already read remain available for manual export when you return in the same tab. If Discord stops providing enough history to verify the selected range, the panel warns you and keeps the messages it has already collected available for manual export.
 
+Copy and Download use the messages, dates, channel, format, and language selected when you click. A manual export can finish after a channel switch, while its completion message belongs to the channel visit where it started. If you click Copy again while a copy is pending, the latest request takes precedence.
+
 ## Export formats
 
 | Format | Best for |
@@ -57,6 +59,10 @@ The exporter follows the channel in the browser address. To export a thread, ope
 HTML exports are single-file archives with the message data embedded. Images, avatars, and custom emoji are still loaded from remote URLs, so remote resources may become unavailable later. Standard Unicode emoji do not depend on remote images.
 
 Forwarded text appears inside the forwarding message. In JSON, `forwarded` is an optional array of strings; CSV adds a `forwarded` column at the end.
+
+CSV uses commas and a UTF-8 byte order mark (BOM). It adds a leading apostrophe to the `id` column and to values that might be interpreted as formulas. Excel reads those cells as text and preserves every ID digit. If Excel does not split the columns automatically, choose **Data → From Text/CSV** and select comma as the delimiter.
+
+For programmatic CSV reads, use BOM-aware decoding (for example, `utf-8-sig` in Python) and strip the first apostrophe from `id` if you need digits only. Use JSON for the original field values.
 
 ## Languages
 

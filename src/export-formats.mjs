@@ -1,6 +1,9 @@
 import { archiveBootstrapSource } from './archive-viewer.mjs';
 import { clean, escapeHtml } from './text.mjs';
 
+// Spreadsheet readers can ignore leading space and control characters before checking for formulas.
+const CSV_FORMULA_PREFIX = /^(?:[\t\r\n]|[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠])/u;
+
 export function createExportFormats(version, discordLabels, mediaTools) {
   const { normalizeAssetUrl, normalizeEmojiAssetUrl, mediaTypeFromUrl, mediaIdentity,
     preferMedia, mergeMedia, mergeReactions } = mediaTools;
@@ -50,13 +53,15 @@ export function createExportFormats(version, discordLabels, mediaTools) {
 
   function csvCell(value) {
     const string = Array.isArray(value) ? value.join('\n') : String(value ?? '');
-    return `"${string.replace(/"/g, '""')}"`;
+    const text = CSV_FORMULA_PREFIX.test(string) ? `'${string}` : string;
+    return `"${text.replace(/"/g, '""')}"`;
   }
 
   function csvExport(messages) {
     const header = ['id', 'timestamp', 'author', 'avatar', 'edited', 'text', 'reply', 'embeds', 'stickers', 'attachments', 'media', 'reactions', 'url', 'forwarded'];
+    // An all-digit ID can lose precision even inside a quoted CSV field.
     const rows = messages.map((message) => [
-      message.id, message.timestamp, message.author, message.avatar, message.edited, message.text,
+      `'${message.id}`, message.timestamp, message.author, message.avatar, message.edited, message.text,
       message.reply, message.embeds, message.stickers, message.attachments,
       (message.media || []).map((entry) => `[${entry.type}] ${entry.url}`), message.reactions.map(reactionText), message.url, message.forwarded
     ].map(csvCell).join(','));
@@ -173,6 +178,7 @@ export function createExportFormats(version, discordLabels, mediaTools) {
   }
 
   async function compactHtmlExport(messages, { route, language, tr, direction, timeZone, generatedAt, dateRange }) {
+    const count = messages.length;
     const formattedTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' }).format(generatedAt);
     const payload = await encodeArchiveDatabase(buildArchiveDatabase(messages));
     const labels = JSON.stringify({
@@ -196,8 +202,8 @@ export function createExportFormats(version, discordLabels, mediaTools) {
   </style>
 </head>
 <body>
-  <header class="archive-hero"><p class="eyebrow">${escapeHtml(tr('archiveTitle'))}</p><h1>${escapeHtml(route?.label || tr('title'))}</h1><div class="archive-meta"><span class="meta-pill">${escapeHtml(dateRange.startDate)} — ${escapeHtml(dateRange.endDate)}</span><span class="meta-pill">${escapeHtml(tr('messageCount', { count: messages.length }))}</span><span class="meta-pill">${escapeHtml(timeZone)}</span><span class="meta-pill">${escapeHtml(formattedTime)}</span></div></header>
-  <div class="toolbar" role="search"><input id="archive-search" class="search" type="search" placeholder="${escapeHtml(tr('searchPlaceholder'))}" aria-label="${escapeHtml(tr('searchPlaceholder'))}"><span id="result-count" class="result-count">${escapeHtml(tr('showing', { visible: messages.length, total: messages.length }))}</span></div>
+  <header class="archive-hero"><p class="eyebrow">${escapeHtml(tr('archiveTitle'))}</p><h1>${escapeHtml(route?.label || tr('title'))}</h1><div class="archive-meta"><span class="meta-pill">${escapeHtml(dateRange.startDate)} — ${escapeHtml(dateRange.endDate)}</span><span class="meta-pill">${escapeHtml(tr('messageCount', { count }))}</span><span class="meta-pill">${escapeHtml(timeZone)}</span><span class="meta-pill">${escapeHtml(formattedTime)}</span></div></header>
+  <div class="toolbar" role="search"><input id="archive-search" class="search" type="search" placeholder="${escapeHtml(tr('searchPlaceholder'))}" aria-label="${escapeHtml(tr('searchPlaceholder'))}"><span id="result-count" class="result-count">${escapeHtml(tr('showing', { visible: count, total: count }))}</span></div>
   <main id="timeline" class="timeline"><div id="archive-loading" class="archive-loading">${escapeHtml(tr('archiveLoading'))}</div></main><a class="back-top" href="#" aria-label="${escapeHtml(tr('backToTop'))}">↑ ${escapeHtml(tr('backToTop'))}</a>
   <script id="archive-data" type="application/octet-stream" data-encoding="${payload.encoding}">${payload.data}</script>
   <script>${archiveBootstrapSource()}</script>
