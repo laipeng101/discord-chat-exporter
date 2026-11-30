@@ -47,7 +47,7 @@ function viewport({
       }
     } : null,
     getAttribute: () => busy ? 'true' : null,
-    querySelector: (selector) => beginning && selector.includes(':scope > div:has(> [class*="emptyChannelIcon_"])') ? {} : null
+    beginning
   };
   return { root, moves };
 }
@@ -72,6 +72,7 @@ function harness({ bounds = { startMs: 10, endExclusiveMs: 20 }, scan, onWait, o
     getRoute: () => api.route,
     getDateBounds: () => bounds,
     getDelay: () => delay,
+    hasChannelBeginning: (root) => root.beginning,
     readTime: () => now,
     async wait(milliseconds) {
       now += milliseconds;

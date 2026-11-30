@@ -1,10 +1,13 @@
 import { clean, uniqueStrings } from './text.mjs';
 
-export const CHANNEL_WELCOME_SELECTOR = 'div:has(> [class*="emptyChannelIcon_"])';
+const CHANNEL_WELCOME_SELECTOR = 'div:has(> [class*="emptyChannelIcon_"])';
+const CHANNEL_BEGINNING_SELECTOR = `:scope > :is(${CHANNEL_WELCOME_SELECTOR}, [class*="channelBeginning"], [class*="channelStart"])`;
 const DISCORD_EPOCH = 1420070400000n;
 const MESSAGE_LIST_SELECTOR = '[data-list-id^="chat-messages"]';
 const LEGACY_LIST_SELECTOR = 'main [role="list"]';
+const CHAT_LIST_SELECTOR = `${MESSAGE_LIST_SELECTOR}, ${LEGACY_LIST_SELECTOR}`;
 const MESSAGE_ROW_SELECTOR = '[id^="chat-messages-"]';
+const MESSAGE_ROW_ID = /^chat-messages-(\d{15,25})-(\d{15,25})$/;
 const HIDDEN_SELECTOR = '[hidden], [aria-hidden="true"]';
 const ATTACHMENT_SELECTOR = [
   'a[href*="cdn.discordapp.com/attachments/"]',
@@ -17,18 +20,31 @@ const ATTACHMENT_SELECTOR = [
   'audio[src]'
 ].join(',');
 
-export function affectsMessageList(root, mutations) {
-  if (!root?.isConnected || root.closest(HIDDEN_SELECTOR)) return true;
-  const listSelector = `${MESSAGE_LIST_SELECTOR}, ${LEGACY_LIST_SELECTOR}`;
-  for (const { target, addedNodes, removedNodes } of mutations) {
-    if (root.contains(target) || target.closest?.(listSelector)) return true;
-    for (const nodes of [addedNodes, removedNodes]) {
-      for (const node of nodes) {
-        if (node.matches?.(listSelector) || node.querySelector?.(listSelector)) return true;
-      }
+function affectsMessageList(root, { target, attributeName, oldValue, addedNodes, removedNodes }) {
+  if (root?.contains(target) || target.closest?.(CHAT_LIST_SELECTOR)) return true;
+  if (attributeName) {
+    if (attributeName === 'data-list-id') return oldValue?.startsWith('chat-messages');
+    if (attributeName === 'role') return oldValue === 'list' && target.closest('main');
+    return (attributeName === 'hidden' || attributeName === 'aria-hidden') &&
+      target.querySelector(CHAT_LIST_SELECTOR);
+  }
+  for (const nodes of [addedNodes, removedNodes]) {
+    for (const node of nodes) {
+      if (node.matches?.(CHAT_LIST_SELECTOR) || node.querySelector?.(CHAT_LIST_SELECTOR)) return true;
     }
   }
   return false;
+}
+
+export function messageListChange(root, mutations) {
+  const rootUnavailable = root && (!root.isConnected || root.closest(HIDDEN_SELECTOR));
+  let change = null;
+  for (const mutation of mutations) {
+    if (!rootUnavailable && !affectsMessageList(root, mutation)) continue;
+    if (mutation.type === 'childList') return 'childList';
+    change = 'attributes';
+  }
+  return change;
 }
 
 export function findScroller(root) {
@@ -49,8 +65,25 @@ export function findScroller(root) {
   return overflowCandidate;
 }
 
-export function createDomReader(discordLabels, mediaTools) {
+export function createDomReader(discordLabels, mediaTools, knownMessageMatchesRoute) {
   const { normalizeAssetUrl, normalizeEmojiAssetUrl, mediaTypeFromUrl, mergeMedia, mergeReactions } = mediaTools;
+  const unkeyedListRoutes = new WeakMap();
+
+  function invalidateViewIdentity() {
+    // Discord can leave the previous channel's DOM mounted after changing the URL.
+    // Read existing lists again only when their rows can be assigned to the route.
+    for (const root of document.querySelectorAll(CHAT_LIST_SELECTOR)) unkeyedListRoutes.set(root, null);
+  }
+
+  function hasChannelBeginning(root, channelId) {
+    // A reused list can establish the boundary only with a channel-specific marker.
+    const mayUseUnkeyedMarker = Boolean(unkeyedListRoutes.get(root));
+    for (const marker of root.querySelectorAll(CHANNEL_BEGINNING_SELECTOR)) {
+      const match = marker.id.match(MESSAGE_ROW_ID);
+      if (match ? match[1] === channelId : mayUseUnkeyedMarker) return true;
+    }
+    return false;
+  }
 
   function snowflakeToMilliseconds(id) {
     try {
@@ -62,9 +95,10 @@ export function createDomReader(discordLabels, mediaTools) {
 
   function getMessageRows(root) {
     const rows = [];
+    const listSelector = root.matches(MESSAGE_LIST_SELECTOR) ? MESSAGE_LIST_SELECTOR : CHAT_LIST_SELECTOR;
     for (const row of root.querySelectorAll(MESSAGE_ROW_SELECTOR)) {
-      const match = row.id.match(/^chat-messages-(\d{15,25})-(\d{15,25})$/);
-      if (!match || row.parentElement.closest(MESSAGE_ROW_SELECTOR)) continue;
+      const match = row.id.match(MESSAGE_ROW_ID);
+      if (!match || row.parentElement.closest(MESSAGE_ROW_SELECTOR) || row.closest(listSelector) !== root) continue;
       const [, channelId, id] = match;
       const article = row.querySelector('[role="article"]');
       // A welcome card can identify its list and mark the start of history,
@@ -77,7 +111,7 @@ export function createDomReader(discordLabels, mediaTools) {
 
   function getLegacyRows(root) {
     return [...root.querySelectorAll('[role="article"]')].flatMap((item) => {
-      if (item.parentElement.closest('[role="article"]')) return [];
+      if (item.parentElement.closest('[role="article"]') || item.closest(CHAT_LIST_SELECTOR) !== root) return [];
       const content = [...item.querySelectorAll('[id^="message-content-"]')]
         .find((node) => !node.closest('[id^="message-reply-context-"], [id^="message-accessories-"]'));
       const id = item.getAttribute('aria-labelledby')?.match(/\bmessage-timestamp-(\d{15,25})\b/)?.[1] ||
@@ -298,9 +332,28 @@ export function createDomReader(discordLabels, mediaTools) {
       .filter((list) => !list.closest(HIDDEN_SELECTOR));
     for (const root of lists) {
       const rows = getMessageRows(root);
-      if (rows.some((row) => row.channelId === route.channelId)) return { root, rows };
-      // Unkeyed legacy/empty lists can only be used if the choice is unambiguous.
-      if (lists.length === 1 && !rows.length) return { root, rows };
+      if (rows.length) {
+        // Scrolling and history boundaries belong to the list as a whole.
+        if (rows.every((row) => row.channelId === route.channelId)) {
+          if (!unkeyedListRoutes.has(root)) unkeyedListRoutes.set(root, route.key);
+          return { root, candidates: rows.filter((row) => !row.isWelcome) };
+        }
+        unkeyedListRoutes.set(root, null);
+        continue;
+      }
+      if (lists.length !== 1) continue;
+
+      // A reused list can refresh known messages, but it cannot establish the
+      // channel of unknown rows. A newly mounted list can still contain old rows.
+      const mayReadUnknown = !unkeyedListRoutes.has(root) || unkeyedListRoutes.get(root) === route.key;
+      const candidates = getLegacyRows(root);
+      if (!mayReadUnknown && !candidates.length) continue;
+      if (!candidates.every(({ id }) => knownMessageMatchesRoute(route, id) ?? mayReadUnknown)) {
+        unkeyedListRoutes.set(root, null);
+        continue;
+      }
+      if (mayReadUnknown) unkeyedListRoutes.set(root, route.key);
+      return { root, candidates };
     }
     return null;
   }
@@ -308,10 +361,7 @@ export function createDomReader(discordLabels, mediaTools) {
   function scan(route, saveRecord) {
     const list = findMessageList(route);
     if (!list) return { ids: [], minMs: NaN, maxMs: NaN, route, root: null };
-    const { root, rows } = list;
-    const candidates = rows.length
-      ? rows.filter((row) => row.channelId === route.channelId && !row.isWelcome)
-      : getLegacyRows(root);
+    const { root, candidates } = list;
     const ids = [];
     const seen = new Set();
     let minMs = Infinity;
@@ -361,5 +411,5 @@ export function createDomReader(discordLabels, mediaTools) {
     };
   }
 
-  return { scan };
+  return { scan, invalidateViewIdentity, hasChannelBeginning };
 }

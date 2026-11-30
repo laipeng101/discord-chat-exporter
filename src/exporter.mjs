@@ -10,18 +10,20 @@
  * Shortcut: Alt/Option + Shift + D toggles the panel.
  */
 
+import { createDomReader, findScroller, messageListChange } from './dom-reader.mjs';
 import { createCollector } from './collection.mjs';
 import { createDiscordLabelParser } from './discord-dom-labels.mjs';
-import { affectsMessageList, createDomReader, findScroller } from './dom-reader.mjs';
 import { createExportFormats } from './export-formats.mjs';
 import { createI18n } from './i18n/runtime.mjs';
 import { createMediaTools } from './media.mjs';
+import { watchNavigation } from './navigation.mjs';
 import { createPanel } from './panel.mjs';
 import { createRecordStore } from './records.mjs';
 import { clean } from './text.mjs';
 
 const GLOBAL_KEY = '__discordChatExporter';
 const STORAGE_KEY = 'discord-chat-exporter:settings:v1';
+const MESSAGE_LIST_ATTRIBUTES = ['id', 'data-list-id', 'role', 'hidden', 'aria-hidden'];
 
 function todayString() {
   const now = new Date();
@@ -89,17 +91,20 @@ export function installExporter(catalog, version) {
   const i18n = createI18n(catalog);
   const discordLabels = createDiscordLabelParser(clean);
   const mediaTools = createMediaTools(() => location.href);
-  const reader = createDomReader(discordLabels, mediaTools);
   const records = createRecordStore(mediaTools);
+  const reader = createDomReader(discordLabels, mediaTools, records.knownMessageMatchesRoute);
   const formats = createExportFormats(version, discordLabels, mediaTools);
   const settings = loadSettings();
   let scanTimer = null;
   let structuralScanPending = false;
-  let lastScan = null;
+  let activeRouteKey;
+  let messageList = null;
+  let lastTitle = '';
   let destroyed = false;
 
   const collector = createCollector({
     getRoute, getDateBounds, readView, setStatus, complete,
+    hasChannelBeginning: reader.hasChannelBeginning,
     getDelay: () => Number(settings.delay) || 700,
     setRunning(running) {
       panel.setRunning(running);
@@ -165,16 +170,17 @@ export function installExporter(catalog, version) {
   }
 
   function scanVisible() {
+    const route = getRoute();
+    if (destroyed || !route || route.key !== activeRouteKey) return reader.scan(null);
+
     // This scan supersedes earlier notifications, including a pending debounce.
     observer.takeRecords();
     contentObserver.takeRecords();
     cancelQueuedScan();
-    const route = getRoute();
+    panel.ensureMounted();
     const scan = reader.scan(route, (observed, hasContent) => records.save(route, observed, hasContent));
-    if (!destroyed) {
-      watchMessageList(scan.root);
-      lastScan = { route, root: scan.root, path: location.pathname, title: document.title };
-    }
+    watchMessageList(scan.root);
+    lastTitle = document.title;
     updateCount(route);
     return scan;
   }
@@ -190,10 +196,11 @@ export function installExporter(catalog, version) {
     setStatus('done', { count: currentCount().selected }, 'success');
   }
 
-  function scheduleStructuralScan(mutations) {
-    const routeChanged = !lastScan || lastScan.path !== location.pathname || lastScan.title !== document.title;
-    if (!routeChanged && (!lastScan.route || !affectsMessageList(lastScan.root, mutations))) return;
-    queueScan(true);
+  function scheduleViewScan(mutations) {
+    panel.ensureMounted();
+    const change = messageListChange(messageList, mutations);
+    if (change === 'childList') queueScan(true);
+    else if (change === 'attributes' || lastTitle !== document.title) queueScan();
   }
 
   function queueScan(structural = false) {
@@ -211,11 +218,11 @@ export function installExporter(catalog, version) {
   }
 
   function watchMessageList(root) {
-    const previous = lastScan?.root;
-    if (root === previous) return;
+    if (root === messageList) return;
     contentObserver.disconnect();
-    previous?.removeEventListener('load', onMediaReady, true);
-    previous?.removeEventListener('loadedmetadata', onMediaReady, true);
+    messageList?.removeEventListener('load', onMediaReady, true);
+    messageList?.removeEventListener('loadedmetadata', onMediaReady, true);
+    messageList = root;
     if (root) {
       contentObserver.observe(root, { attributes: true, characterData: true, subtree: true });
       root.addEventListener('load', onMediaReady, true);
@@ -333,12 +340,53 @@ export function installExporter(catalog, version) {
     setStatus('cleared', {}, 'success');
   }
 
-  panel.mount();
-  const observer = new MutationObserver(scheduleStructuralScan);
+  const observer = new MutationObserver(scheduleViewScan);
   // Watch in-place edits and media/reaction attributes only in the selected list.
   const contentObserver = new MutationObserver(() => queueScan());
-  observer.observe(document.body, { childList: true, subtree: true });
-  scanVisible();
+
+  function disconnectView() {
+    observer.disconnect();
+    watchMessageList(null);
+    cancelQueuedScan();
+  }
+
+  function syncRoute() {
+    const nextKey = getRoute()?.key ?? null;
+    if (nextKey === activeRouteKey) {
+      panel.ensureMounted();
+      return;
+    }
+
+    const firstRoute = activeRouteKey === undefined;
+    activeRouteKey = nextKey;
+    const interrupted = collector.stop();
+    disconnectView();
+    if (!firstRoute) reader.invalidateViewIdentity();
+
+    if (!nextKey) {
+      panel.unmount();
+      return;
+    }
+
+    setStatus(interrupted ? 'routeChanged' : 'idle', {}, interrupted ? 'warning' : 'normal');
+    panel.mount();
+    // The document outlives a replaced body. Watch only on chat routes.
+    observer.observe(document, {
+      childList: true, subtree: true, attributeOldValue: true,
+      attributeFilter: MESSAGE_LIST_ATTRIBUTES
+    });
+    if (firstRoute) scanVisible();
+    else {
+      lastTitle = document.title;
+      updateCount();
+      queueScan(true);
+    }
+  }
+
+  const stopWatchingNavigation = watchNavigation(syncRoute, MESSAGE_LIST_ATTRIBUTES);
+  // A page restored from the back/forward cache must not resume old collection.
+  window.addEventListener('pagehide', collector.cancel);
+  syncRoute();
 
   window[GLOBAL_KEY] = {
     version,
@@ -354,15 +402,12 @@ export function installExporter(catalog, version) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      collector.cancel();
-      observer.disconnect();
-      watchMessageList(null);
-      lastScan = null;
-      cancelQueuedScan();
-      panel.destroy();
+      stopWatchingNavigation();
+      window.removeEventListener('pagehide', collector.cancel);
+      collector.stop();
+      disconnectView();
+      panel.unmount();
       delete window[GLOBAL_KEY];
     }
   };
-
-  console.info('[Discord Chat Exporter] Ready. Alt + Shift + D toggles the panel.');
 }

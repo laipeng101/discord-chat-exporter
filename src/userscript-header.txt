@@ -1,9 +1,10 @@
 // ==UserScript==
 // @namespace    https://greasyfork.org/scripts/discord-chat-exporter
-// @version      1.6.2
-// @match        https://discord.com/channels/*
-// @match        https://ptb.discord.com/channels/*
-// @match        https://canary.discord.com/channels/*
+// @version      1.6.3
+// @match        https://discord.com/*
+// @match        https://ptb.discord.com/*
+// @match        https://canary.discord.com/*
+// @noframes
 // @run-at       document-idle
 // @grant        none
 // @license      MIT

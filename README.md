@@ -28,7 +28,7 @@ Export Discord messages you can already view by date range to TXT, JSON, CSV, or
 
    <https://greasyfork.org/scripts/592901-discord-chat-exporter-date-range-multi-language>
 
-3. Open or refresh `https://discord.com/channels/...`.
+3. Open Discord Web and go to a channel, thread, or DM. The panel appears when you enter the conversation.
 
 If the panel is hidden, press `Alt/Option + Shift + D` to show it again.
 
@@ -43,7 +43,7 @@ If the panel is hidden, press `Alt/Option + Shift + D` to show it again.
 
 Dates use your browser's local time zone; the end date includes the whole selected day.
 
-The exporter follows the channel in the browser address. To export a thread, open the thread as its own channel page. If Discord stops providing enough history to verify the selected range, the panel warns you and keeps the messages it has already collected available for manual export.
+The exporter follows the channel in the browser address. To export a thread, open the thread as its own channel page. Leaving a conversation stops automatic collection for it. Messages already read remain available for manual export when you return in the same tab. If Discord stops providing enough history to verify the selected range, the panel warns you and keeps the messages it has already collected available for manual export.
 
 ## Export formats
 
@@ -70,12 +70,13 @@ Automatic mode uses the first supported language in the browser's language prefe
 - Does not bypass permissions or recover deleted messages.
 - Automatic collection relies on Discord's current web DOM/virtual list; Discord updates may affect it.
 - Does not call Discord private APIs or upload chat content.
+- Clearing collected messages removes them from the export cache. The tab retains their IDs until reload to identify stale message lists during channel switches.
 - Remote media URLs in HTML exports may expire, be removed, or require login.
 
 ## Development / Documentation
 
 - With Node.js 22+, run `npm ci`, then `npm run build` to regenerate the standalone userscript. Run `npm run check` to verify the bundle and run the localization, traversal, DOM, and export tests.
-- [exporter.mjs](src/exporter.mjs) connects the userscript lifecycle, browser actions, settings, and panel. [dom-reader.mjs](src/dom-reader.mjs) reads Discord's rendered messages, [records.mjs](src/records.mjs) merges and selects records, and [collection.mjs](src/collection.mjs) controls date traversal and pagination.
+- [exporter.mjs](src/exporter.mjs) connects the userscript lifecycle, browser actions, settings, and panel. [navigation.mjs](src/navigation.mjs) observes browser route changes, [dom-reader.mjs](src/dom-reader.mjs) reads Discord's rendered messages, [records.mjs](src/records.mjs) merges and selects records, and [collection.mjs](src/collection.mjs) controls date traversal and pagination.
 - [export-formats.mjs](src/export-formats.mjs) builds TXT, JSON, CSV and HTML. [archive-viewer.mjs](src/archive-viewer.mjs) supplies the inline viewer that runs inside the exported HTML.
 - [GitHub Releases](https://github.com/laipeng101/discord-chat-exporter/releases) — version history
 - [Publishing guide](docs/greasyfork/PUBLISHING_GUIDE.md) — maintainer release workflow

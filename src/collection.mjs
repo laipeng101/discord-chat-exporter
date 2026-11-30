@@ -1,5 +1,3 @@
-import { CHANNEL_WELCOME_SELECTOR } from './dom-reader.mjs';
-
 const COLLECTION_STALL_MS = 12000;
 const LATEST_SETTLE_MS = 4500;
 const PAGINATION_ATTEMPTS = [
@@ -21,8 +19,16 @@ function isAtBottom(scroller) {
   return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
 }
 
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function sleep(milliseconds, signal) {
+  return new Promise((resolve) => {
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, milliseconds);
+    signal.addEventListener('abort', finish);
+  });
 }
 
 function scrollSignature(scroller, scan) {
@@ -38,12 +44,6 @@ function moveScroller(scroller, direction) {
 
 function jumpToLoadedEdge(scroller, direction) {
   scroller.scrollTop = direction < 0 ? 0 : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-}
-
-function hasChannelBeginning(root) {
-  return Boolean(root.querySelector(
-    `:scope > ${CHANNEL_WELCOME_SELECTOR}, :scope > [class*="channelBeginning"], :scope > [class*="channelStart"]`
-  ));
 }
 
 function hasMessagePlaceholders(node) {
@@ -126,7 +126,7 @@ function isWaitingForLatest(root, scroller) {
 }
 
 export function createCollector({
-  getRoute, getDateBounds, getDelay, readView, setStatus, setRunning, complete,
+  getRoute, getDateBounds, getDelay, readView, hasChannelBeginning, setStatus, setRunning, complete,
   readTime = () => performance.now(), wait = sleep
 }) {
   let activeJob = null;
@@ -159,11 +159,8 @@ export function createCollector({
     }
     if (!bounds) return;
 
-    const job = { cancelled: false, routeKey: route.key };
-    const interruption = () => {
-      if (job.cancelled || activeJob !== job) return 'cancelled';
-      return getRoute()?.key === job.routeKey ? '' : 'routeChanged';
-    };
+    const job = new AbortController();
+    const isCurrentRoute = () => getRoute()?.key === route.key;
     activeJob = job;
     setRunning(true);
 
@@ -181,10 +178,9 @@ export function createCollector({
     let previousSignature = '';
 
     try {
-      while (step < maximumSteps) {
-        const stopped = interruption();
-        if (stopped) {
-          setStatus(stopped, {}, 'warning');
+      while (activeJob === job && step < maximumSteps) {
+        if (!isCurrentRoute()) {
+          setStatus('routeChanged', {}, 'warning');
           return;
         }
 
@@ -207,7 +203,7 @@ export function createCollector({
             return;
           }
           setStatus('scanning');
-          await wait(delay);
+          await wait(delay, job.signal);
           continue;
         }
 
@@ -221,11 +217,10 @@ export function createCollector({
         if (scan.maxMs >= bounds.endExclusiveMs) coverage[1] = 'covered';
 
         if (coverage[-1] === 'covered' && coverage[1] === 'covered') {
-          const download = complete(() => !interruption());
+          const download = complete(() => activeJob === job && isCurrentRoute());
           if (download) {
             await download;
-            const interrupted = interruption();
-            if (interrupted) setStatus(interrupted, {}, 'warning');
+            if (activeJob === job && !isCurrentRoute()) setStatus('routeChanged', {}, 'warning');
           }
           return;
         }
@@ -255,7 +250,7 @@ export function createCollector({
         }
         const stableFor = now - lastProgressAt;
         if (atEdge && (direction < 0
-          ? hasChannelBeginning(scan.root) || scan.ids.includes(route.channelId)
+          ? hasChannelBeginning(scan.root, route.channelId) || scan.ids.includes(route.channelId)
           : !waitingForLatest && stableFor >= LATEST_SETTLE_MS)) {
           coverage[direction] = 'covered';
           continue;
@@ -270,7 +265,7 @@ export function createCollector({
             state = { attempts: 0, reenter: false, waitUntil: 0, scroller };
             paginationByEdge.set(edgeKey, state);
           }
-          if (advancePagination(scroller, boundary, direction, state, now)) await wait(delay);
+          if (advancePagination(scroller, boundary, direction, state, now)) await wait(delay, job.signal);
           else coverage[direction] = 'incomplete';
           continue;
         }
@@ -282,10 +277,10 @@ export function createCollector({
 
         if (atEdge) jumpToLoadedEdge(scroller, direction);
         else moveScroller(scroller, direction);
-        await wait(delay);
+        await wait(delay, job.signal);
       }
 
-      setStatus(interruption() || 'stalled', {}, 'warning');
+      if (activeJob === job) setStatus(isCurrentRoute() ? 'stalled' : 'routeChanged', {}, 'warning');
     } finally {
       if (activeJob === job) {
         activeJob = null;
@@ -294,9 +289,18 @@ export function createCollector({
     }
   }
 
-  function cancelAutomaticCollection() {
-    if (activeJob) activeJob.cancelled = true;
+  function stop() {
+    const job = activeJob;
+    if (!job) return false;
+    activeJob = null;
+    job.abort();
+    setRunning(false);
+    return true;
   }
 
-  return { start: startAutomaticCollection, cancel: cancelAutomaticCollection };
+  function cancelAutomaticCollection() {
+    if (stop()) setStatus('cancelled', {}, 'warning');
+  }
+
+  return { start: startAutomaticCollection, cancel: cancelAutomaticCollection, stop };
 }

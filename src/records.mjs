@@ -17,6 +17,7 @@ function compareSnowflakes(a, b) {
 
 export function createRecordStore({ mergeAttachments, mergeMedia }) {
   const channels = new Map();
+  const clearedIds = new Map();
   let countCache = null;
 
   function save(route, observed, hasContent) {
@@ -52,8 +53,10 @@ export function createRecordStore({ mergeAttachments, mergeMedia }) {
       url: `${route.url}/${id}`
     });
     // Rescans can change message data. The timestamp is fixed by its ID.
-    if (!previous && countCache?.records === records && inRange(timestampMs, countCache.bounds)) {
-      countCache.selected++;
+    if (!previous) {
+      const remembered = clearedIds.get(route.key);
+      if (remembered?.delete(id) && !remembered.size) clearedIds.delete(route.key);
+      if (countCache?.records === records && inRange(timestampMs, countCache.bounds)) countCache.selected++;
     }
   }
 
@@ -86,9 +89,26 @@ export function createRecordStore({ mergeAttachments, mergeMedia }) {
   }
 
   function clear(route) {
-    if (countCache?.records === channels.get(route.key)) countCache = null;
+    const records = channels.get(route.key);
+    if (!records) return;
+    // Keep only attribution evidence so a stale list cannot refill another channel.
+    const remembered = clearedIds.get(route.key) || new Set();
+    for (const id of records.keys()) remembered.add(id);
+    clearedIds.set(route.key, remembered);
+    if (countCache?.records === records) countCache = null;
     channels.delete(route.key);
   }
 
-  return { save, selectedRecords, count, clear };
+  function knownMessageMatchesRoute(route, id) {
+    if (channels.get(route.key)?.has(id) || clearedIds.get(route.key)?.has(id)) return true;
+    for (const records of channels.values()) {
+      if (records.has(id)) return false;
+    }
+    for (const ids of clearedIds.values()) {
+      if (ids.has(id)) return false;
+    }
+    return null;
+  }
+
+  return { save, selectedRecords, count, clear, knownMessageMatchesRoute };
 }

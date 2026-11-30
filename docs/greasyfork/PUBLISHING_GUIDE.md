@@ -15,7 +15,7 @@ For a future `vX.Y.Z`:
 
 1.  Edit the sources in `src/` and bump `@version` in `src/userscript-header.txt`. Run `npm ci` and `npm run build`.
 2.  Run `npm run check` to verify the bundle, localization, date traversal, DOM parsing, and export fixtures.
-3.  Regression-test in a real browser: single day, cross-day, empty range, all four formats, cancel, channel switch, hide and shortcut restore.
+3.  Regression-test in a real browser. Start on a non-chat Discord page and enter a channel without reloading. Check direct entry, back and forward, channel switching during collection, hide and shortcut restore, single-day and cross-day ranges, empty ranges, and all four formats.
 4.  Commit the change.
 5.  Create an annotated tag: `git tag -a vX.Y.Z -m "Discord Chat Exporter vX.Y.Z"`.
 6.  Push: `git push origin main && git push origin vX.Y.Z`.

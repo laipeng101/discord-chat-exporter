@@ -7,6 +7,8 @@ export function createPanel({ settings, i18n, resolveLanguage, t, actions, updat
   let shadow = null;
   let elements = {};
   let lastStatus = { key: 'idle', values: {} };
+  let active = false;
+  let isVisible = true;
   let isMinimized = false;
   let isRunning = false;
 
@@ -145,9 +147,7 @@ export function createPanel({ settings, i18n, resolveLanguage, t, actions, updat
       isMinimized = !isMinimized;
       elements.panel.classList.toggle('minimized', isMinimized);
     });
-    elements.close.addEventListener('click', () => {
-      host.style.display = 'none';
-    });
+    elements.close.addEventListener('click', () => setVisible(false));
 
     makeDraggable();
     setRunning(isRunning);
@@ -184,42 +184,53 @@ export function createPanel({ settings, i18n, resolveLanguage, t, actions, updat
     bindElements();
   }
 
-  function mountPanel() {
-    document.getElementById(PANEL_ID)?.remove();
+  function ensureMounted() {
+    const body = document.body;
+    if (!active || !body || host?.parentNode === body) return;
+    for (const duplicate of document.querySelectorAll(`#${PANEL_ID}`)) duplicate.remove();
+    if (host) {
+      body.appendChild(host);
+      return;
+    }
+
     host = document.createElement('div');
     host.id = PANEL_ID;
     host.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:2147483647;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px)';
+    host.style.display = isVisible ? '' : 'none';
     shadow = host.attachShadow({ mode: 'open' });
-    document.body.appendChild(host);
+    body.appendChild(host);
     renderPanel();
   }
 
-  function togglePanel() {
-    if (!host?.isConnected) mountPanel();
-    host.style.display = host.style.display === 'none' ? '' : 'none';
+  function setVisible(visible) {
+    if (!active) return;
+    isVisible = visible;
+    ensureMounted();
+    if (host) host.style.display = visible ? '' : 'none';
   }
 
   function onKeyDown(event) {
     if (event.altKey && event.shiftKey && event.code === 'KeyD') {
       event.preventDefault();
-      togglePanel();
+      setVisible(!isVisible);
     }
   }
 
   function mount() {
-    mountPanel();
+    active = true;
     document.addEventListener('keydown', onKeyDown, true);
+    ensureMounted();
   }
 
-  function destroy() {
+  function unmount() {
+    active = false;
     document.removeEventListener('keydown', onKeyDown, true);
     host?.remove();
-    host = null;
   }
 
   return {
-    mount, destroy, setCount, setStatus, setRunning,
-    show: () => { if (host) host.style.display = ''; },
-    hide: () => { if (host) host.style.display = 'none'; }
+    mount, unmount, ensureMounted, setCount, setStatus, setRunning,
+    show: () => setVisible(true),
+    hide: () => setVisible(false)
   };
 }

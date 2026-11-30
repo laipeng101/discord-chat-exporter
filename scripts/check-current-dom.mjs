@@ -11,6 +11,9 @@ const date = '2026-11-04';
 const guildId = '1000000000000000001';
 const channelId = '1000000000000000002';
 const otherChannelId = '1000000000000000003';
+const channelPath = `/channels/${guildId}/${channelId}`;
+const otherChannelPath = `/channels/${guildId}/${otherChannelId}`;
+const panelId = 'discord-chat-exporter-host';
 const firstSnowflake = BigInt(new Date(2026, 10, 4, 12).getTime() - 1420070400000) << 22n;
 const ids = Object.fromEntries([
   'head', 'continuation', 'sameName', 'orphan', 'attachment', 'reply', 'forward',
@@ -89,9 +92,12 @@ function installBlobApis(window) {
   Object.assign(window, { Blob, CompressionStream, DecompressionStream, Response, TextDecoder, TextEncoder });
 }
 
-function openFixture(t, { withOtherList = false, rows, startDate = date, script = source, freezeClock = false } = {}) {
+function openFixture(t, {
+  withOtherList = false, rows, startDate = date, script = source, freezeClock = false,
+  path = channelPath, beforeInstall
+} = {}) {
   const dom = new JSDOM(fixture({ withOtherList, rows }), {
-    url: `https://discord.com/channels/${guildId}/${channelId}`,
+    url: `https://discord.com${path}`,
     runScripts: 'outside-only',
     beforeParse(window) {
       installBlobApis(window);
@@ -113,12 +119,333 @@ function openFixture(t, { withOtherList = false, rows, startDate = date, script 
   window.localStorage.setItem('discord-chat-exporter:settings:v1', JSON.stringify({
     language: 'en', startDate, endDate: date
   }));
+  beforeInstall?.(window);
   window.eval(script);
 
   const api = window.__discordChatExporter;
   const getRecord = (id) => api.messages().find((record) => record.id === id);
   return { window, api, getRecord };
 }
+
+function trackTimers(window) {
+  const timers = new Map();
+  const { setTimeout, clearTimeout } = window;
+  let timerId = 0;
+  window.setTimeout = (callback, delay, ...args) => {
+    // jsdom uses zero-delay timers to dispatch real history traversal events.
+    if (!delay) return setTimeout(callback, delay, ...args);
+    timers.set(--timerId, { callback, delay });
+    return timerId;
+  };
+  window.clearTimeout = (id) => timers.delete(id) || clearTimeout(id);
+  return timers;
+}
+
+test('starts on all three Discord origins and mounts only after entering a conversation', async (t) => {
+  assert.deepEqual([...source.matchAll(/^\/\/ @match\s+(\S+)$/gm)].map(([, pattern]) => pattern), [
+    'https://discord.com/*', 'https://ptb.discord.com/*', 'https://canary.discord.com/*'
+  ]);
+  assert.match(source, /^\/\/ @noframes$/m);
+
+  const { api, window } = openFixture(t, { path: '/store', rows: '' });
+  const { document, history } = window;
+  const timers = trackTimers(window);
+  const panel = () => document.getElementById(panelId);
+  const shortcut = () => document.dispatchEvent(new window.KeyboardEvent('keydown', {
+    altKey: true, shiftKey: true, code: 'KeyD', cancelable: true
+  }));
+  assert.equal(panel(), null);
+  assert.equal(shortcut(), true);
+  document.querySelector('ol').append(document.createElement('li'));
+  await Promise.resolve();
+  assert.equal(timers.size, 0, 'no background scan on non-chat routes');
+
+  history.pushState({}, '', channelPath);
+  assert.ok(panel(), 'a same-document push mounts the panel before messages arrive');
+  assert.equal(api.count(), 0);
+  document.querySelector('ol').insertAdjacentHTML('beforeend', row(ids.head, content(ids.head, 'Loaded later')));
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(api.count(), 1);
+
+  const navigate = async (action) => {
+    const navigated = new Promise((resolve) => window.addEventListener('popstate', resolve, { once: true }));
+    history[action]();
+    await navigated;
+  };
+  await navigate('back');
+  assert.equal(panel(), null);
+  assert.equal(shortcut(), true);
+  assert.equal(timers.size, 0);
+  await navigate('forward');
+  assert.equal(document.querySelectorAll(`#${panelId}`).length, 1);
+  assert.equal(api.count(), 1, 'records survive leaving and returning to the channel');
+
+  assert.notEqual(history.pushState, window.History.prototype.pushState);
+  api.destroy();
+  assert.equal(history.pushState, window.History.prototype.pushState);
+  assert.equal(history.replaceState, window.History.prototype.replaceState);
+  assert.equal(panel(), null);
+  assert.equal(timers.size, 0);
+});
+
+test('uses the native navigation event when available without wrapping History', (t) => {
+  const { api, window } = openFixture(t, {
+    path: '/channels/@me', rows: '', beforeInstall(window) {
+      window.navigation = Object.assign(new window.EventTarget(), { currentEntry: {} });
+    }
+  });
+  const { document, history, navigation } = window;
+  assert.equal(history.pushState, window.History.prototype.pushState);
+  assert.equal(history.replaceState, window.History.prototype.replaceState);
+  assert.equal(document.getElementById(panelId), null);
+
+  const replace = (path) => {
+    history.replaceState({}, '', path);
+    navigation.dispatchEvent(new window.Event('currententrychange'));
+  };
+  replace(`/channels/@me/${channelId}`);
+  assert.ok(document.getElementById(panelId), 'an empty DM still has a panel');
+  replace('/store');
+  assert.equal(document.getElementById(panelId), null);
+  api.destroy();
+  replace(channelPath);
+  assert.equal(document.getElementById(panelId), null);
+});
+
+test('detects legacy browser navigation when the app cached History before installation', async (t) => {
+  let appNavigate;
+  const { window, api } = openFixture(t, {
+    path: '/store', rows: row(ids.head, content(ids.head, 'Part of the existing router view')), beforeInstall(window) {
+      appNavigate = window.history.pushState.bind(window.history);
+      window.document.querySelector('ol').hidden = true;
+    }
+  });
+  const { document } = window;
+  const timers = trackTimers(window);
+  assert.equal(document.getElementById(panelId), null);
+
+  appNavigate({}, '', channelPath);
+  document.querySelector('ol').hidden = false;
+  await Promise.resolve();
+  assert.ok(document.getElementById(panelId));
+  [...timers.values()][0].callback();
+  assert.equal(api.count(), 1);
+
+  appNavigate({}, '', '/store');
+  document.querySelector('main').replaceChildren();
+  await Promise.resolve();
+  assert.equal(document.getElementById(panelId), null);
+  assert.equal(timers.size, 0);
+
+  document.querySelector('main').innerHTML = messageList(`<li>${content(ids.otherChannel, 'Existing unkeyed row')}</li>`);
+  await Promise.resolve();
+  assert.equal(timers.size, 0);
+  appNavigate({}, '', otherChannelPath);
+  document.querySelector('ol li').id = `chat-messages-${otherChannelId}-${ids.otherChannel}`;
+  await Promise.resolve();
+  assert.ok(document.getElementById(panelId), 'a canonical ID change alone can reveal the route');
+  [...timers.values()][0].callback();
+  assert.equal(api.count(), 1);
+});
+
+test('mounts on direct entry even when History methods cannot be wrapped', (t) => {
+  const { window, api } = openFixture(t, {
+    beforeInstall(window) {
+      Object.freeze(window.history);
+    }
+  });
+  assert.ok(window.document.getElementById(panelId));
+  assert.ok(api.count());
+});
+
+test('reattaches the same panel after host or body replacement and preserves its controls', async (t) => {
+  const { api, window } = openFixture(t, { rows: '' });
+  const { document } = window;
+  const timers = trackTimers(window);
+  const host = document.getElementById(panelId);
+  const panel = host.shadowRoot;
+  panel.querySelector('.minimize').click();
+  panel.querySelector('.close').click();
+  host.style.top = '40px';
+  host.replaceWith(host.cloneNode(true));
+  await Promise.resolve();
+  assert.equal(document.getElementById(panelId), host);
+  assert.equal(document.querySelectorAll(`#${panelId}`).length, 1);
+  assert.equal(host.style.display, 'none');
+
+  const body = document.body.cloneNode(true);
+  body.querySelector('main').innerHTML = messageList(row(ids.head, content(ids.head, 'Replacement body')));
+  document.body = body;
+  await Promise.resolve();
+  assert.equal(host.parentNode, body);
+  assert.equal(host.style.display, 'none');
+  assert.equal(host.style.top, '40px');
+  assert.ok(panel.querySelector('.panel').classList.contains('minimized'));
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.equal(api.messages()[0].text, 'Replacement body');
+
+  const shortcut = new window.KeyboardEvent('keydown', { altKey: true, shiftKey: true, code: 'KeyD', cancelable: true });
+  document.dispatchEvent(shortcut);
+  assert.equal(shortcut.defaultPrevented, true);
+  assert.equal(host.style.display, '');
+  assert.equal(document.querySelectorAll(`#${panelId}`).length, 1);
+});
+
+test('rejects an old unkeyed list through route changes and accepts matching row IDs', async (t) => {
+  const legacyRow = (id, body) => `<li role="article">${content(id, body)}</li>`;
+  const { api, window } = openFixture(t, { rows: legacyRow(ids.head, 'Old channel') });
+  const { document, history } = window;
+  const timers = trackTimers(window);
+  const root = document.querySelector('ol');
+  assert.equal(api.messages()[0].text, 'Old channel', 'direct entry supports legacy message DOM');
+
+  history.replaceState({}, '', otherChannelPath);
+  assert.equal(api.scan().root, null);
+  assert.equal(api.count(), 0);
+  root.firstElementChild.id = `chat-messages-${channelId}-${ids.head}`;
+  root.firstElementChild.innerHTML = content(ids.otherChannel, 'New channel');
+  assert.equal(api.scan().root, null, 'a canonical row for another channel is also rejected');
+
+  root.firstElementChild.id = `chat-messages-${otherChannelId}-${ids.otherChannel}`;
+  await Promise.resolve();
+  assert.equal(timers.size, 1);
+  [...timers.values()][0].callback();
+  assert.deepEqual(Array.from(api.messages(), ({ id }) => id), [ids.otherChannel]);
+
+  history.replaceState({}, '', channelPath);
+  assert.equal(api.scan().root, null);
+  root.closest('.scroller_x').outerHTML = messageList(legacyRow(ids.continuation, 'Fresh legacy list'));
+  api.scan();
+  assert.deepEqual(Array.from(api.messages(), ({ text }) => text), ['Old channel', 'Fresh legacy list']);
+});
+
+test('leaving and returning during a wait cancels the job without affecting a new run', async (t) => {
+  const { window, api } = openFixture(t, { rows: row(ids.head, content(ids.head, 'In range')) });
+  const { document, history } = window;
+  const timers = trackTimers(window);
+  const scroller = document.querySelector('.scroller_x');
+  Object.defineProperties(scroller, { clientHeight: { value: 500 }, scrollHeight: { value: 1000 } });
+  scroller.scrollBy = () => {};
+  const panel = document.getElementById(panelId).shadowRoot;
+
+  const oldRun = api.start();
+  const [oldWait] = timers.keys();
+  assert.equal(timers.get(oldWait)?.delay, 700);
+  history.pushState({}, '', otherChannelPath);
+  assert.equal(timers.has(oldWait), false, 'route departure clears the active wait');
+  assert.equal(panel.querySelector('.cancel').hidden, true);
+  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages.routeChanged);
+  history.pushState({}, '', channelPath);
+
+  const newRun = api.start();
+  await oldRun;
+  assert.equal(panel.querySelector('.cancel').hidden, false, 'the old job cannot change the new job controls');
+  const [newWait] = timers.keys();
+  assert.equal(timers.get(newWait)?.delay, 700);
+  history.replaceState({}, '', `${channelPath}/${ids.head}`);
+  assert.ok(timers.has(newWait), 'a message link in the same channel preserves the job');
+  window.dispatchEvent(new window.Event('pagehide'));
+  await newRun;
+  assert.equal(timers.size, 0);
+  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages.cancelled);
+});
+
+test('reuses known legacy rows on return without assigning unknown rows to either channel', (t) => {
+  const legacyRow = (id, body) => `<li role="article">${content(id, body)}</li>`;
+  const { api, window } = openFixture(t, { rows: legacyRow(ids.head, 'Old content') });
+  const { document, history } = window;
+  const root = document.querySelector('ol');
+  const duplicate = root.cloneNode(true);
+  window.confirm = () => true;
+  const clear = document.getElementById(panelId).shadowRoot.querySelector('.clear');
+  assert.equal(api.count(), 1);
+  clear.click();
+  assert.equal(api.count(), 0);
+
+  history.pushState({}, '', otherChannelPath);
+  root.replaceWith(duplicate);
+  assert.equal(api.scan().root, null, 'a new list node does not change a known message’s channel');
+  assert.equal(api.count(), 0);
+  duplicate.replaceWith(root);
+  root.insertAdjacentHTML('beforeend', legacyRow(ids.otherChannel, 'Unverified message'));
+
+  history.pushState({}, '', channelPath);
+  assert.equal(api.scan().root, null, 'a mixed legacy view is unsafe to traverse');
+  assert.equal(api.count(), 0);
+  root.lastElementChild.remove();
+  document.getElementById(`message-content-${ids.head}`).textContent = 'Current content';
+  assert.equal(api.scan().root, root);
+  assert.equal(api.messages()[0].text, 'Current content');
+
+  clear.click();
+  assert.equal(api.count(), 0);
+  assert.equal(api.scan().root, root);
+  assert.equal(api.count(), 1);
+});
+
+test('an outer list cannot read legacy rows from a nested list', (t) => {
+  const nested = `<ol role="list"><li role="article">${content(ids.head, 'Nested legacy message')}</li></ol>`;
+  const { api } = openFixture(t, { rows: nested });
+  assert.equal(api.count(), 0);
+});
+
+test('recognizes a thread starter already seen in both its parent and thread', (t) => {
+  const { api, window } = openFixture(t, { rows: row(ids.head, content(ids.head, 'Parent message')) });
+  const root = window.document.querySelector('ol');
+
+  assert.equal(api.count(), 1);
+  window.history.pushState({}, '', `/channels/${guildId}/${ids.head}`);
+  root.innerHTML = row(ids.head, content(ids.head, 'Thread starter'), { channel: ids.head });
+  api.scan();
+  assert.equal(api.count(), 1);
+
+  root.innerHTML = `<li role="article">${content(ids.head, 'Thread starter edited')}</li>`;
+  api.scan();
+  assert.equal(api.messages()[0].text, 'Thread starter edited');
+});
+
+async function checkOldBeginningMarker(t, oldMarker, verifiedCurrentRows) {
+  const welcome = (id) => `<div id="chat-messages-${id}-${id}"><div class="emptyChannelIcon_x"></div></div>`;
+  const after = String(firstSnowflake + (86400000n << 22n));
+  const { api, window } = openFixture(t, { rows: oldMarker ?? welcome(channelId) });
+  const { document, history } = window;
+  const timers = trackTimers(window);
+  const panel = document.getElementById(panelId).shadowRoot;
+  panel.querySelector('.auto-download').click();
+  const scroller = document.querySelector('.scroller_x');
+  Object.defineProperties(scroller, { clientHeight: { value: 500 }, scrollHeight: { value: 1000 } });
+  let downloads = 0;
+  window.URL.createObjectURL = () => 'blob:https://discord.com/mixed-view';
+  window.HTMLAnchorElement.prototype.click = () => { downloads++; };
+  const root = scroller.querySelector('ol');
+
+  history.pushState({}, '', otherChannelPath);
+  if (oldMarker) root.firstElementChild.replaceWith(root.firstElementChild.cloneNode(true));
+  root.insertAdjacentHTML('beforeend', row(ids.head, content(ids.head, 'In range'), { channel: otherChannelId }) +
+    row(after, content(after, 'Newer message'), { channel: otherChannelId }));
+  const task = api.start();
+  const [wait] = timers.values();
+  assert.equal(wait?.delay, 700, 'the old welcome card cannot certify the new channel');
+  assert.equal(api.count(), verifiedCurrentRows);
+  assert.equal(downloads, 0);
+
+  root.firstElementChild.outerHTML = welcome(otherChannelId);
+  wait.callback();
+  await task;
+  assert.equal(api.count(), 1);
+  assert.equal(downloads, 1);
+}
+
+test('waits for a single-channel view before using its welcome card as history coverage', async (t) => {
+  await checkOldBeginningMarker(t, null, 0);
+});
+
+test('does not use an unkeyed beginning marker in a reused list for the next channel', async (t) => {
+  await checkOldBeginningMarker(t, '<li class="channelBeginning_x">Previous channel start</li>', 1);
+});
 
 test('isolates the active channel and uses message rows even when they have no text', (t) => {
   const { api, getRecord } = openFixture(t, { withOtherList: true });
@@ -257,6 +584,8 @@ test('retains lazy previews before the row unmounts despite in-place updates', a
 
   // These signals arrive between the preview mounting and the list virtualizing the row.
   item.style.setProperty('--row-offset', '12px');
+  container.querySelector('video').setAttribute('aria-hidden', 'false');
+  window.document.body.appendChild(window.document.createElement('aside'));
   container.querySelector('video').dispatchEvent(new window.Event('loadedmetadata'));
   await Promise.resolve();
   assert.deepEqual([...timers.keys()], [scheduled]);
@@ -350,7 +679,7 @@ test('matches the baseline in all four formats and both HTML encodings', { skip:
   assert.equal(await exportFormat(candidate, 'html'), await exportFormat(baseline, 'html'));
 });
 
-test('cancelling automatic HTML export before the archive is ready prevents the download', async (t) => {
+async function checkInterruptedHtmlExport(t, interrupt, status) {
   const before = String(firstSnowflake - (86400000n << 22n));
   const after = String(firstSnowflake + (86400000n << 22n));
   const app = openFixture(t, {
@@ -371,14 +700,24 @@ test('cancelling automatic HTML export before the archive is ready prevents the 
     constructor(format) {
       super(format);
       compressed = true;
-      api.cancel();
+      interrupt(app);
     }
   };
   window.HTMLAnchorElement.prototype.click = () => assert.fail('cancelled run downloaded a file');
   await api.start();
   assert.ok(compressed);
-  assert.equal(panel.querySelector('.status').dataset.tone, 'warning');
-  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages.cancelled);
+  assert.equal(panel.querySelector('.status').textContent, readCatalog().en.messages[status]);
+}
+
+test('cancelling automatic HTML export before the archive is ready prevents the download', async (t) => {
+  await checkInterruptedHtmlExport(t, ({ api }) => api.cancel(), 'cancelled');
+});
+
+test('switching away and back during automatic HTML export invalidates the pending download', async (t) => {
+  await checkInterruptedHtmlExport(t, ({ window }) => {
+    window.history.pushState({}, '', otherChannelPath);
+    window.history.pushState({}, '', channelPath);
+  }, 'idle');
 });
 
 test('selects every locale in the installed panel and uses it in the exported archive', async (t) => {
